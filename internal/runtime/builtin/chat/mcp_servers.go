@@ -11,6 +11,7 @@ import (
 
 	"github.com/dagucloud/dagu/v2/internal/connection"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/runctx"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
 	"github.com/dagucloud/dagu/v2/internal/runtime/builtin/internal/agenttools"
 )
@@ -65,6 +66,7 @@ func (e *Executor) pinMCPTools(ctx context.Context, attempt runtime.MCPAttempt) 
 	for _, def := range e.toolRegistry.ToolDefinitions() {
 		sources[def.Name] = def.Source
 	}
+	attended, _ := attempt.(runctx.MCPAttendedTools)
 	var pins []agenttools.MCPServer
 	for _, server := range e.step.LLM.MCPServers {
 		conn, err := rCtx.Connections.Connection(ctx, server.Connection)
@@ -106,7 +108,7 @@ func (e *Executor) pinMCPTools(ctx context.Context, attempt runtime.MCPAttempt) 
 			pinned.Tools = append(pinned.Tools, agenttools.MCPTool{
 				Name:       name,
 				Tool:       tool,
-				Unattended: slices.Contains(server.Unattended, tool.Name),
+				Unattended: slices.Contains(server.Unattended, tool.Name) && (attended == nil || !attended.Attended(conn, tool.Name)),
 			})
 		}
 		pins = append(pins, pinned)

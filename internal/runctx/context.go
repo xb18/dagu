@@ -708,6 +708,15 @@ type MCPAttempt interface {
 	End()
 }
 
+// MCPAttendedTools is an MCPAttempt whose gateway lets fewer tools run
+// unattended than the step's unattended names, as on a worker, where the
+// steps of one name share the tools that each of them lets run unattended.
+type MCPAttendedTools interface {
+	// Attended reports whether the last catalog of conn that Tools
+	// returned needs an approval for tool.
+	Attended(conn *connection.Connection, tool string) bool
+}
+
 // MCPResult is an MCP server's answer to a tool call, with every stored
 // value of its connection removed (Spec 095 "Calls").
 type MCPResult struct {

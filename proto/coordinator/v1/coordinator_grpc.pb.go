@@ -165,13 +165,14 @@ type CoordinatorServiceClient interface {
 	// FetchSkillFiles sends every file of one version of a skill that a step
 	// of the caller's attempt names (Spec 092), so the worker can mount it.
 	FetchSkillFiles(ctx context.Context, in *FetchSkillFilesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SkillFileChunk], error)
-	// ListMCPTools answers one page of the tool catalog of an mcp connection
-	// that a step of the caller's attempt names in mcp_servers, with every
-	// stored value removed (Spec 095 "On a Worker").
+	// ListMCPTools answers one page of the tools of an mcp connection that a
+	// step of the caller's attempt names in mcp_servers: those that every step
+	// of the name offers, with every stored value removed (Spec 095 "On a
+	// Worker").
 	ListMCPTools(ctx context.Context, in *ListMCPToolsRequest, opts ...grpc.CallOption) (*ListMCPToolsResponse, error)
 	// CallMCPTool sends one tool call of such a step to the connection's MCP
-	// server and answers the result, with every stored value removed. No
-	// message carries a credential.
+	// server and answers the result, with every stored value removed, or
+	// only checks the connection. No message carries a credential.
 	CallMCPTool(ctx context.Context, in *CallMCPToolRequest, opts ...grpc.CallOption) (*CallMCPToolResponse, error)
 }
 
@@ -687,13 +688,14 @@ type CoordinatorServiceServer interface {
 	// FetchSkillFiles sends every file of one version of a skill that a step
 	// of the caller's attempt names (Spec 092), so the worker can mount it.
 	FetchSkillFiles(*FetchSkillFilesRequest, grpc.ServerStreamingServer[SkillFileChunk]) error
-	// ListMCPTools answers one page of the tool catalog of an mcp connection
-	// that a step of the caller's attempt names in mcp_servers, with every
-	// stored value removed (Spec 095 "On a Worker").
+	// ListMCPTools answers one page of the tools of an mcp connection that a
+	// step of the caller's attempt names in mcp_servers: those that every step
+	// of the name offers, with every stored value removed (Spec 095 "On a
+	// Worker").
 	ListMCPTools(context.Context, *ListMCPToolsRequest) (*ListMCPToolsResponse, error)
 	// CallMCPTool sends one tool call of such a step to the connection's MCP
-	// server and answers the result, with every stored value removed. No
-	// message carries a credential.
+	// server and answers the result, with every stored value removed, or
+	// only checks the connection. No message carries a credential.
 	CallMCPTool(context.Context, *CallMCPToolRequest) (*CallMCPToolResponse, error)
 	mustEmbedUnimplementedCoordinatorServiceServer()
 }

@@ -438,13 +438,14 @@ func (c *mcpCoordinator) CallMCPTool(_ context.Context, _ serviceregistry.HostIn
 }
 
 // pagedCatalog answers the catalog of connection conn-1 at generation in two
-// pages of one tool each, and a restart for the second page restarts times.
+// pages of one tool each, search, unattended, and read, and a restart for
+// the second page restarts times.
 func pagedCatalog(generation int64, restarts int) func(*coordinatorv1.ListMCPToolsRequest) (*coordinatorv1.ListMCPToolsResponse, error) {
 	return func(req *coordinatorv1.ListMCPToolsRequest) (*coordinatorv1.ListMCPToolsResponse, error) {
 		page := &coordinatorv1.ListMCPToolsResponse{ConnectionId: "conn-1", Generation: generation, AgeMs: 60_000}
 		switch req.GetCursor() {
 		case "":
-			page.Tools = []*coordinatorv1.MCPTool{{Name: "search", InputSchema: []byte(`{"type":"object"}`), Hash: "h1"}}
+			page.Tools = []*coordinatorv1.MCPTool{{Name: "search", InputSchema: []byte(`{"type":"object"}`), Hash: "h1", Unattended: true}}
 			page.NextCursor = "next"
 			page.Account = "docs-bot"
 		default:
@@ -489,6 +490,9 @@ func TestRemoteMCPGatewayTools(t *testing.T) {
 	assert.Equal(t, "ask", client.listed[0].GetCaller().GetStepName())
 	assert.Equal(t, "claim-1", client.listed[0].GetCaller().GetClaimToken())
 	assert.Equal(t, "next", client.listed[1].GetCursor())
+	attended := attempt.(runctx.MCPAttendedTools)
+	assert.False(t, attended.Attended(docsConnection, "search"))
+	assert.True(t, attended.Attended(docsConnection, "read"), "a step of the name does not let read run unattended")
 	account, err := conns.Account(context.Background(), docsConnection)
 	require.NoError(t, err)
 	assert.Equal(t, "docs-bot", account)
@@ -501,11 +505,11 @@ func TestRemoteMCPGatewayTools(t *testing.T) {
 	assert.Equal(t, runctx.MCPUpstreamUnavailable, cerr.Outcome)
 }
 
-// A call goes to the coordinator with the connection and the generation
-// that the attempt started with, and gets the coordinator's answer or its
-// outcome, with the hold of a Retry-After on the worker's clock. A later
-// listing of another generation fails the next check with
-// connection_changed.
+// A check and a call go to the coordinator with the connection and the
+// generation that the attempt started with, and get the coordinator's
+// answer or its outcome, with the hold of a Retry-After on the worker's
+// clock. A later listing of another generation fails the next check with
+// connection_changed, without a request.
 func TestRemoteMCPGatewayCall(t *testing.T) {
 	t.Parallel()
 	client := &mcpCoordinator{tokenCoordinator: issuing(), list: pagedCatalog(3, 0)}
@@ -518,10 +522,15 @@ func TestRemoteMCPGatewayCall(t *testing.T) {
 		return &coordinatorv1.CallMCPToolResponse{Text: "found", StructuredContent: []byte(`{"n":1}`)}, nil
 	}
 	require.NoError(t, attempt.Check(ctx, docsConnection, 3))
+	checked := client.called[0]
+	assert.True(t, checked.GetCheckOnly())
+	assert.Equal(t, "conn-1", checked.GetConnectionId())
+	assert.EqualValues(t, 3, checked.GetGeneration())
 	res, err := attempt.Call(ctx, docsConnection, 3, "search", json.RawMessage(`{"q":"notes"}`))
 	require.NoError(t, err)
 	assert.Equal(t, &runtime.MCPResult{Text: "found", Structured: []byte(`{"n":1}`)}, res)
-	sent := client.called[0]
+	sent := client.called[1]
+	assert.False(t, sent.GetCheckOnly())
 	assert.Equal(t, "conn-1", sent.GetConnectionId())
 	assert.EqualValues(t, 3, sent.GetGeneration())
 	assert.Equal(t, "search", sent.GetTool())
@@ -548,7 +557,7 @@ func TestRemoteMCPGatewayCall(t *testing.T) {
 	_, err = attempt.Call(ctx, docsConnection, 3, "search", json.RawMessage(`{"q":"`+strings.Repeat("x", 1<<20)+`"}`))
 	require.ErrorAs(t, err, &cerr)
 	assert.Equal(t, runctx.MCPRequestTooLarge, cerr.Outcome)
-	assert.Len(t, client.called, 3, "a call over 1 MiB is not sent")
+	assert.Len(t, client.called, 4, "a call over 1 MiB is not sent")
 
 	client.list = pagedCatalog(4, 0)
 	_, err = attempt.Tools(ctx, docsConnection)
@@ -556,6 +565,31 @@ func TestRemoteMCPGatewayCall(t *testing.T) {
 	err = attempt.Check(ctx, docsConnection, 3)
 	require.ErrorAs(t, err, &cerr)
 	assert.Equal(t, runctx.MCPConnectionChanged, cerr.Outcome)
+	assert.Len(t, client.called, 4)
+}
+
+// A check fails with the connection_changed that the coordinator answers,
+// before any hold of the worker's policy applies, and keeps it for the rest
+// of the attempt.
+func TestRemoteMCPGatewayCheck(t *testing.T) {
+	t.Parallel()
+	client := &mcpCoordinator{tokenCoordinator: issuing(), list: pagedCatalog(3, 0)}
+	_, _, attempt := newMCPConnections(t, client)
+	ctx := context.Background()
+	_, err := attempt.Tools(ctx, docsConnection)
+	require.NoError(t, err)
+
+	client.call = func(*coordinatorv1.CallMCPToolRequest) (*coordinatorv1.CallMCPToolResponse, error) {
+		return &coordinatorv1.CallMCPToolResponse{Error: &coordinatorv1.MCPGatewayError{
+			Outcome: "connection_changed", Message: "connection_changed: rotated",
+		}}, nil
+	}
+	var cerr *runctx.MCPCallError
+	for range 2 {
+		require.ErrorAs(t, attempt.Check(ctx, docsConnection, 3), &cerr)
+		assert.Equal(t, runctx.MCPConnectionChanged, cerr.Outcome)
+	}
+	assert.Len(t, client.called, 1, "a lost connection is not checked again")
 }
 
 // Under a coordinator that does not state that it serves the MCP gateway,

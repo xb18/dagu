@@ -241,13 +241,25 @@ type remoteMCPAttempt struct {
 	pins map[string]remoteMCPPin
 }
 
+var _ runctx.MCPAttendedTools = (*remoteMCPAttempt)(nil)
+
 // remoteMCPPin is the connection and the credential generation of the
-// catalog that an attempt started with, and lost, the outcome that holds for
-// the rest of the attempt once a listing showed that they changed.
+// catalog that an attempt started with, the tools of the last listing that
+// need an approval, and lost, the outcome that holds for the rest of the
+// attempt once a listing or a check showed that the connection changed.
 type remoteMCPPin struct {
 	id         string
 	generation int64
+	attended   map[string]bool
 	lost       *runctx.MCPCallError
+}
+
+// remoteMCPListing is a catalog as the coordinator listed it, of the
+// connection with the ID id.
+type remoteMCPListing struct {
+	catalog  *connection.Catalog
+	id       string
+	attended map[string]bool
 }
 
 func (a *remoteMCPAttempt) caller() *coordinatorv1.MCPCaller {
@@ -263,45 +275,64 @@ func (a *remoteMCPAttempt) caller() *coordinatorv1.MCPCaller {
 // later one that shows another, or fails with connection_changed or
 // reconnect_required, makes Check fail.
 func (a *remoteMCPAttempt) Tools(ctx context.Context, conn *connection.Connection) (*connection.Catalog, error) {
-	catalog, id, err := a.list(ctx, conn.Name)
+	listing, err := a.list(ctx, conn.Name)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	pin, pinned := a.pins[conn.Name]
-	var cerr *runctx.MCPCallError
 	switch {
 	case err != nil:
-		if pinned && errors.As(err, &cerr) && (cerr.Outcome == runctx.MCPConnectionChanged || cerr.Outcome == runctx.MCPReconnectRequired) {
-			pin.lost = cerr
-			a.pins[conn.Name] = pin
+		if pinned {
+			a.lose(conn.Name, pin, err)
 		}
 		return nil, err
 	case !pinned:
-		a.pins[conn.Name] = remoteMCPPin{id: id, generation: catalog.Generation}
-	case pin.id != id || pin.generation != catalog.Generation:
+		pin = remoteMCPPin{id: listing.id, generation: listing.catalog.Generation}
+	case pin.id != listing.id || pin.generation != listing.catalog.Generation:
 		pin.lost = &runctx.MCPCallError{Outcome: runctx.MCPConnectionChanged,
 			Text: fmt.Sprintf("connection %q was rotated, reconnected, removed, or replaced since the attempt started", conn.Name)}
-		a.pins[conn.Name] = pin
 	}
-	return catalog, nil
+	pin.attended = listing.attended
+	a.pins[conn.Name] = pin
+	return listing.catalog, nil
+}
+
+// lose keeps err in pin when it is a connection_changed or
+// reconnect_required, which holds for the rest of the attempt. The caller
+// holds a.mu.
+func (a *remoteMCPAttempt) lose(name string, pin remoteMCPPin, err error) {
+	var cerr *runctx.MCPCallError
+	if errors.As(err, &cerr) && (cerr.Outcome == runctx.MCPConnectionChanged || cerr.Outcome == runctx.MCPReconnectRequired) {
+		pin.lost = cerr
+		a.pins[name] = pin
+	}
+}
+
+// Attended reports whether the coordinator's last listing of conn showed
+// tool as one that some step of the name does not let run unattended.
+func (a *remoteMCPAttempt) Attended(conn *connection.Connection, tool string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pins[conn.Name].attended[tool]
 }
 
 // list reads every page of the catalog of the connection named name, and
 // starts again when the catalog changes between pages.
-func (a *remoteMCPAttempt) list(ctx context.Context, name string) (*connection.Catalog, string, error) {
+func (a *remoteMCPAttempt) list(ctx context.Context, name string) (*remoteMCPListing, error) {
 	for restarts := 0; ; restarts++ {
-		catalog, id, restart, err := a.listOnce(ctx, name)
+		listing, restart, err := a.listOnce(ctx, name)
 		if !restart {
-			return catalog, id, err
+			return listing, err
 		}
 		if restarts == maxMCPListRestarts {
-			return nil, "", &runctx.MCPCallError{Outcome: runctx.MCPUpstreamUnavailable,
+			return nil, &runctx.MCPCallError{Outcome: runctx.MCPUpstreamUnavailable,
 				Text: fmt.Sprintf("the tools of connection %q changed during each of %d listings", name, maxMCPListRestarts+1)}
 		}
 	}
 }
 
-func (a *remoteMCPAttempt) listOnce(ctx context.Context, name string) (catalog *connection.Catalog, id string, restart bool, err error) {
+func (a *remoteMCPAttempt) listOnce(ctx context.Context, name string) (*remoteMCPListing, bool, error) {
 	c := a.gateway.conns
+	var listing *remoteMCPListing
 	cursor := ""
 	for {
 		resp, err := a.gateway.client.ListMCPTools(ctx, c.owner, &coordinatorv1.ListMCPToolsRequest{
@@ -309,17 +340,20 @@ func (a *remoteMCPAttempt) listOnce(ctx context.Context, name string) (catalog *
 		})
 		switch {
 		case err != nil:
-			return nil, "", false, mcpRPCError(err)
+			return nil, false, mcpRPCError(err)
 		case resp.GetError() != nil:
-			return nil, "", false, mcpGatewayError(resp.GetError(), c.now())
+			return nil, false, mcpGatewayError(resp.GetError(), c.now())
 		case resp.GetRestart():
-			return nil, "", true, nil
+			return nil, true, nil
 		}
-		if catalog == nil {
-			id = resp.GetConnectionId()
-			catalog = &connection.Catalog{
-				Generation: resp.GetGeneration(),
-				ListedAt:   c.now().Add(-time.Duration(resp.GetAgeMs()) * time.Millisecond),
+		if listing == nil {
+			listing = &remoteMCPListing{
+				id: resp.GetConnectionId(),
+				catalog: &connection.Catalog{
+					Generation: resp.GetGeneration(),
+					ListedAt:   c.now().Add(-time.Duration(resp.GetAgeMs()) * time.Millisecond),
+				},
+				attended: make(map[string]bool),
 			}
 			if account := resp.GetAccount(); account != "" {
 				c.mu.Lock()
@@ -328,27 +362,47 @@ func (a *remoteMCPAttempt) listOnce(ctx context.Context, name string) (catalog *
 			}
 		}
 		for _, tool := range resp.GetTools() {
-			catalog.Tools = append(catalog.Tools, connection.Tool{
+			listing.catalog.Tools = append(listing.catalog.Tools, connection.Tool{
 				Name: tool.GetName(), Description: tool.GetDescription(),
 				InputSchema: tool.GetInputSchema(), Annotations: tool.GetAnnotations(), Hash: tool.GetHash(),
 			})
+			if !tool.GetUnattended() {
+				listing.attended[tool.GetName()] = true
+			}
 		}
 		if cursor = resp.GetNextCursor(); cursor == "" {
-			return catalog, id, false, nil
+			return listing, false, nil
 		}
 	}
 }
 
-// Check fails with the outcome that a listing of the attempt found to hold
-// for conn for the rest of the attempt. The coordinator checks the rest
-// when it gets the call.
-func (a *remoteMCPAttempt) Check(_ context.Context, conn *connection.Connection, _ int64) error {
+// Check asks the coordinator whether conn and the generation that the
+// attempt started with still hold, reading the stored state and sending
+// nothing to the server, and keeps a connection_changed or
+// reconnect_required for the rest of the attempt.
+func (a *remoteMCPAttempt) Check(ctx context.Context, conn *connection.Connection, generation int64) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	if lost := a.pins[conn.Name].lost; lost != nil {
-		return lost
+	pin := a.pins[conn.Name]
+	a.mu.Unlock()
+	if pin.lost != nil {
+		return pin.lost
 	}
-	return nil
+	c := a.gateway.conns
+	resp, err := a.gateway.client.CallMCPTool(ctx, c.owner, &coordinatorv1.CallMCPToolRequest{
+		Caller: a.caller(), Connection: conn.Name, ConnectionId: pin.id, Generation: generation, CheckOnly: true,
+	})
+	switch {
+	case err != nil:
+		err = mcpRPCError(err)
+	case resp.GetError() != nil:
+		err = mcpGatewayError(resp.GetError(), c.now())
+	default:
+		return nil
+	}
+	a.mu.Lock()
+	a.lose(conn.Name, a.pins[conn.Name], err)
+	a.mu.Unlock()
+	return err
 }
 
 // Call sends one tool call through the coordinator, which checks it again

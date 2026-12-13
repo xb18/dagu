@@ -93,9 +93,21 @@ func SetRelayRecheckIntervalForTest(h *Handler, interval time.Duration) {
 }
 
 // SetMCPSessionLimitForTest sets how many sessions of the MCP gateway h
-// keeps open.
+// keeps in use.
 func SetMCPSessionLimitForTest(h *Handler, limit int) {
 	h.mcpSessions.max = limit
+}
+
+// SetMCPSessionIdleForTest sets the time after which h parks an unused
+// session of the MCP gateway, and checks the lease of its attempt.
+func SetMCPSessionIdleForTest(h *Handler, idle time.Duration) {
+	h.mcpSessions.idle = idle
+}
+
+// SetMCPStepWaitForTest sets how long a request of the MCP gateway waits
+// for the report that its step runs.
+func SetMCPStepWaitForTest(h *Handler, wait time.Duration) {
+	h.mcpStepWait = wait
 }
 
 // SetSkillFilesTimeoutForTest sets how long a source of skill files that

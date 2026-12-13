@@ -243,6 +243,7 @@ type Handler struct {
 	modelGateway              *aigateway.Gateway                 // Model gateway of the steps on workers; nil serves none
 	mcpGateway                runctx.MCPGateway                  // MCP gateway of the steps on workers; nil serves none
 	mcpSessions               mcpSessions                        // Open sessions of the MCP gateway
+	mcpStepWait               time.Duration                      // Overrides mcpStartWait when positive
 	relayRecheckInterval      time.Duration                      // How often an open relay stream checks its lease; 0 is the default
 	relayOpenTimeout          time.Duration                      // How long a relay stream may take to send its open message; 0 is the default
 	relayStreams              relayStreams                       // Open relay streams of each attempt
@@ -520,6 +521,7 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		},
 	}
 	h.removals.now = func() time.Time { return h.clock() }
+	h.mcpSessions.leaseGone = h.mcpLeaseGone
 	return h
 }
 
@@ -3699,6 +3701,9 @@ func (h *Handler) closeCachedInactiveAttempt(
 ) {
 	if status == nil || attempt == nil {
 		return
+	}
+	if status.Status.IsTerminal() {
+		h.mcpSessions.end(status.AttemptKey)
 	}
 	if status.Status != ir.Waiting && !status.Status.IsTerminal() {
 		return

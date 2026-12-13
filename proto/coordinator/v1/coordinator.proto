@@ -136,14 +136,15 @@ service CoordinatorService {
   // of the caller's attempt names (Spec 092), so the worker can mount it.
   rpc FetchSkillFiles (FetchSkillFilesRequest) returns (stream SkillFileChunk);
 
-  // ListMCPTools answers one page of the tool catalog of an mcp connection
-  // that a step of the caller's attempt names in mcp_servers, with every
-  // stored value removed (Spec 095 "On a Worker").
+  // ListMCPTools answers one page of the tools of an mcp connection that a
+  // step of the caller's attempt names in mcp_servers: those that every step
+  // of the name offers, with every stored value removed (Spec 095 "On a
+  // Worker").
   rpc ListMCPTools (ListMCPToolsRequest) returns (ListMCPToolsResponse);
 
   // CallMCPTool sends one tool call of such a step to the connection's MCP
-  // server and answers the result, with every stored value removed. No
-  // message carries a credential.
+  // server and answers the result, with every stored value removed, or
+  // only checks the connection. No message carries a credential.
   rpc CallMCPTool (CallMCPToolRequest) returns (CallMCPToolResponse);
 }
 
@@ -1230,8 +1231,9 @@ message ListMCPToolsRequest {
   string cursor = 3;  // next_cursor of the previous page; empty for the first
 }
 
-// ListMCPToolsResponse is one page of at most 4 MiB. Every page of a listing
-// comes from one catalog of one credential generation.
+// ListMCPToolsResponse is one page of at most 4 MiB, all fields included.
+// Every page of a listing comes from one catalog of one credential
+// generation.
 message ListMCPToolsResponse {
   MCPGatewayError error = 1;  // Set alone when the listing failed
   repeated MCPTool tools = 2;
@@ -1251,6 +1253,7 @@ message MCPTool {
   bytes input_schema = 3;  // JSON
   bytes annotations = 4;   // JSON; empty for none
   string hash = 5;         // Of the description, input schema, and annotations
+  bool unattended = 6;     // Every step of the name lets it run unattended
 }
 
 // CallMCPToolRequest is at most 1 MiB.
@@ -1261,8 +1264,12 @@ message CallMCPToolRequest {
   int64 generation = 4;      // From the listing that the attempt started with
   string tool = 5;           // The tool's name on the server
   bytes arguments = 6;       // A JSON object
+  // Set to check only that the connection and its generation still hold, as
+  // before a call; tool and arguments are then empty, and nothing is sent.
+  bool check_only = 7;
 }
 
+// CallMCPToolResponse is at most 8 MiB.
 message CallMCPToolResponse {
   MCPGatewayError error = 1;    // Set alone when the call was refused or failed
   string text = 2;              // Text content, and a line for each other item

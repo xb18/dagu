@@ -82,24 +82,26 @@ Implemented so far:
   Worker](#on-a-worker) states: the worker applies the policy of the
   step, and the coordinator lists the tools in pages of at most 4 MiB
   and sends each call, under its checks of the caller, the lease, the
-  attempt, the step, and the steps of one name, with the attempt and the
-  step checked again every 10 seconds during a call. A step of a child
-  DAG gets the gateway only in an attempt of its own. The coordinator
-  refuses a server whose name or dialed address is a loopback or
-  unspecified address. A worker reports the consumer `mcp_servers`, and
-  a coordinator that serves the gateway states it with each task. Under
-  another coordinator, admission asks nothing for a connection that the
-  DAG names only in `mcp_servers`, and a step with `mcp_servers` fails
-  when it starts with `gateway_unavailable`. The step must not have
-  ended by the status that the worker reports; that it has started is
-  not checked. As in a local run, each call opens its own session with
-  the server: the coordinator's sessions of an attempt, a step, and a
-  connection keep the tokens that it sent removed from later answers. A
-  session closes after 5 minutes without a listing or a call, and when a
-  check during a call, or the need of room for a new session, finds the
-  lease of its attempt gone. The coordinator writes the process-log line
-  of each call that it receives, and the worker writes one for each call
-  as in a local run.
+  attempt, and the steps of the name. A listing offers the tools that
+  every step of the name offers, unattended where every one lets them
+  run so. A request waits up to 10 seconds for the worker's report that
+  a step of the name runs, since that report follows the start. A call
+  is checked again when its turn comes and every 10 seconds while it
+  runs. Before each call the worker asks the coordinator whether the
+  connection and its generation still hold. The coordinator dials only
+  the addresses of a server's name that are not loopback or unspecified
+  addresses, and refuses one that has no other with
+  `connection_forbidden`. A worker reports the consumer `mcp_servers`,
+  and a coordinator that serves the gateway states it with each task.
+  Under another coordinator, admission asks nothing for a connection
+  that the DAG names only in `mcp_servers`, and a step with
+  `mcp_servers` fails when it starts with `gateway_unavailable`. As in a
+  local run, each call opens its own session with the server: a session
+  of the coordinator, of an attempt, a step, and a connection, keeps the
+  tokens that it sent removed from later answers. The coordinator closes
+  the sessions of an attempt when the attempt reports its end. It writes
+  the process-log line of each call that it receives, and the worker
+  writes one for each call as in a local run.
 
 `mcp_servers` on `agent.run` and `harness.run`, the
 [Loopback Listener](#loopback-listener), `mcp_servers.<cli>` on a worker,
@@ -655,10 +657,12 @@ A CLI step reaches the gateway of its attempt through one listener.
   seconds, and ends the call when a check fails.
 - The coordinator keeps one session with the server for each attempt,
   step, connection, and credential generation, and at most 128 sessions
-  at a time. A session closes after 5 minutes without a call, and when
-  the lease of its attempt ends. A listing or a call that needs a new
-  session while 128 are open gets `gateway_busy`. One that an open
-  session serves never does.
+  in use at a time. A session without a listing or a call for 5 minutes
+  stops counting toward the 128, and closes when its attempt ends or its
+  lease is gone, so the tokens it sent stay removed from its answers for
+  the whole attempt. A listing or a call that needs a new session, or
+  one unused for 5 minutes, while 128 are in use gets `gateway_busy`.
+  One that a session in use serves never does.
 - A call that the worker sends to the coordinator holds the attempt with
   the proof of its dispatch, the step, the connection, the tool's name on
   the server, and the arguments, at most 1 MiB in all. Its answer holds
@@ -666,7 +670,8 @@ A CLI step reaches the gateway of its attempt through one listener.
   8 MiB in all. A catalog comes in pages of at most
   4 MiB, and no listing mixes pages of two catalogs or of two credential
   generations. The answer to a listing names the account of the
-  connection.
+  connection's credential of that generation, with every stored value
+  removed.
 - A call whose answer the worker does not get within the 35 seconds of
   [Limits](#limits) gets `upstream_unavailable`. The worker cannot tell
   whether the server got the call, so the call counts as a call and not
@@ -790,7 +795,7 @@ the step goes on.
 | `auth_rejected` | Call | The server rejected the retried credential, and the connection stays `connected` |
 | `insufficient_scope` | Call | The server answered 403 with `insufficient_scope`. The error names the scope |
 | `upstream_unavailable` | Listing, call | A network failure, a timeout, a 5xx, or a refresh that failed for a reason that may pass. On a worker, also a call whose answer the worker never got from the coordinator |
-| `gateway_busy` | Listing, call | On a worker, the listing or the call needs a new session while 128 are open. One that an open session serves never gets it |
+| `gateway_busy` | Listing, call | On a worker, the listing or the call needs a new session, or one unused for 5 minutes, while 128 are in use. One that a session in use serves never gets it |
 | `request_too_large` | Call | On `chat.completion`, the arguments are over 1 MiB. On a worker, the request to the coordinator would be over 1 MiB, and the worker does not send it. A CLI's request over a limit of the listener gets the status 413 instead, with no MCP result |
 | `invalid_arguments` | Call | On `chat.completion`, the arguments are not a JSON object. The gateway does not send them |
 | `upstream_error` | Call | The server answered with an HTTP status that has no outcome of its own, such as 400 or 404, or did not answer as an MCP server, or its answer holds a stored value where removal would change the result ([Credentials](#credentials)) |

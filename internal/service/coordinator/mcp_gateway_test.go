@@ -6,6 +6,7 @@ package coordinator_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/connection"
+	"github.com/dagucloud/dagu/v2/internal/connection/mcpclient/mcpprobe"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
@@ -33,31 +35,48 @@ import (
 	coordinatorv1 "github.com/dagucloud/dagu/v2/proto/coordinator/v1"
 )
 
-// fakeMCPGateway serves catalog, and answers each call with the tool's name.
-// While block is open, a call waits for it or for the end of its context.
+// fakeMCPGateway serves catalog, and answers each call with the tool's name,
+// or with result or callErr when set. While block is open, a call waits for
+// it or for the end of its context. It counts the attempts that it starts
+// and ends.
 type fakeMCPGateway struct {
-	mu      sync.Mutex
-	catalog connection.Catalog
-	calls   []string
-	block   chan struct{}
+	mu       sync.Mutex
+	catalog  connection.Catalog
+	listErr  error
+	callErr  error
+	result   string
+	calls    []string
+	block    chan struct{}
+	attempts int
+	ended    int
 }
 
 func (g *fakeMCPGateway) Admit(context.Context) error { return nil }
 
 func (g *fakeMCPGateway) Attempt(step string) runctx.MCPAttempt {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.attempts++
 	return &fakeMCPAttempt{gateway: g, step: step}
 }
 
-func (g *fakeMCPGateway) setCatalog(catalog connection.Catalog) {
+func (g *fakeMCPGateway) update(change func(*fakeMCPGateway)) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.catalog = catalog
+	change(g)
 }
 
 func (g *fakeMCPGateway) sent() []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return append([]string(nil), g.calls...)
+}
+
+// counts returns how many attempts the gateway started and ended.
+func (g *fakeMCPGateway) counts() (started, ended int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.attempts, g.ended
 }
 
 type fakeMCPAttempt struct {
@@ -68,6 +87,9 @@ type fakeMCPAttempt struct {
 func (a *fakeMCPAttempt) Tools(context.Context, *connection.Connection) (*connection.Catalog, error) {
 	a.gateway.mu.Lock()
 	defer a.gateway.mu.Unlock()
+	if a.gateway.listErr != nil {
+		return nil, a.gateway.listErr
+	}
 	catalog := a.gateway.catalog
 	return &catalog, nil
 }
@@ -84,7 +106,7 @@ func (a *fakeMCPAttempt) Check(_ context.Context, _ *connection.Connection, gene
 func (a *fakeMCPAttempt) Call(ctx context.Context, _ *connection.Connection, _ int64, tool string, args json.RawMessage) (*runctx.MCPResult, error) {
 	a.gateway.mu.Lock()
 	a.gateway.calls = append(a.gateway.calls, a.step+" "+tool+" "+string(args))
-	block := a.gateway.block
+	block, callErr, result := a.gateway.block, a.gateway.callErr, a.gateway.result
 	a.gateway.mu.Unlock()
 	if block != nil {
 		select {
@@ -93,25 +115,47 @@ func (a *fakeMCPAttempt) Call(ctx context.Context, _ *connection.Connection, _ i
 			return nil, &runctx.MCPCallError{Outcome: runctx.MCPUpstreamUnavailable, Text: "canceled"}
 		}
 	}
-	return &runctx.MCPResult{Text: "result of " + tool}, nil
+	if callErr != nil {
+		return nil, callErr
+	}
+	if result == "" {
+		result = "result of " + tool
+	}
+	return &runctx.MCPResult{Text: result}, nil
 }
 
-func (a *fakeMCPAttempt) End() {}
+func (a *fakeMCPAttempt) End() {
+	a.gateway.mu.Lock()
+	defer a.gateway.mu.Unlock()
+	a.gateway.ended++
+}
 
 // mcpRun is an attempt that worker-1 runs of mcp-dag in workspace ops,
-// dispatched with the claim token claim-1. Its step ask names the static mcp
-// connection docs and lets search run unattended, plain names none, local
-// names local, whose server is on the coordinator's host, and dup names docs
-// as a step and as the exit handler, which both offer search and read and
-// let only read run unattended together. Its local DAG child has a step ask
-// that names docs too.
+// dispatched with the claim token claim-1, whose steps name the static mcp
+// connection docs of the tools search, read, and delete:
+//
+//   - ask lets search run unattended; plain names no connection; local names
+//     local, whose server is on the coordinator's host.
+//   - dup, a step and the exit handler, both offer search and read; only
+//     read runs unattended in both.
+//   - all offers every tool.
+//   - pick, a step that offers every tool and the success handler that
+//     offers search alone.
+//   - clash, a step that offers read and the failure handler that offers
+//     search.
+//   - fin, a step and the abort handler, both letting search run
+//     unattended.
+//
+// Its local DAG child has a step ask that names docs too.
 type mcpRun struct {
 	handler *coordinator.Handler
 	gateway *fakeMCPGateway
+	conns   connection.Store
+	leases  dispatch.DAGRunLeaseStore
 	attempt dagrun.Attempt
 	dag     *ir.DAG
 	caller  *coordinatorv1.MCPCaller
-	docsID  string
+	docs    *connection.Connection
 }
 
 type mcpRunOptions struct {
@@ -126,29 +170,41 @@ func newMCPRun(t *testing.T, opts mcpRunOptions) *mcpRun {
 	stores := file.NewServerStores(&config.Config{Paths: config.PathsConfig{DataDir: t.TempDir()}})
 	conns, err := stores.ConnectionStore()
 	require.NoError(t, err)
-	var docsID string
+	var docs *connection.Connection
 	for name, resource := range map[string]string{"docs": "https://docs.example.com", "local": "https://localhost:8443"} {
 		conn, err := conns.Create(ctx, &connection.Connection{
 			Workspace: "ops", Name: name, Provider: connection.ProviderMCP, Grant: connection.GrantStatic, Resource: resource,
 		})
 		require.NoError(t, err)
 		if name == "docs" {
-			docsID = conn.ID
+			docs = conn
 		}
 	}
 
 	chat := func(name string, servers ...ir.MCPServer) ir.Step {
 		return ir.Step{Name: name, ExecutorConfig: ir.ExecutorConfig{Type: ir.ExecutorTypeChat}, LLM: &ir.LLMConfig{Model: "gpt-5", MCPServers: servers}}
 	}
+	docsWith := func(tools, unattended []string) ir.MCPServer {
+		return ir.MCPServer{Connection: "docs", Tools: tools, Unattended: unattended}
+	}
 	ops := ir.NewLabels([]string{"workspace=ops"})
-	askDocs := ir.MCPServer{Connection: "docs", Unattended: []string{"search"}}
+	askDocs := docsWith(nil, []string{"search"})
 	dag := &ir.DAG{
 		Name: "mcp-dag", Labels: ops,
 		Steps: []ir.Step{
 			chat("ask", askDocs), chat("plain"), chat("local", ir.MCPServer{Connection: "local"}),
-			chat("dup", ir.MCPServer{Connection: "docs", Tools: []string{"search", "read"}, Unattended: []string{"search", "read"}}),
+			chat("dup", docsWith([]string{"search", "read"}, []string{"search", "read"})),
+			chat("all", docsWith(nil, nil)),
+			chat("pick", docsWith(nil, nil)),
+			chat("clash", docsWith([]string{"read"}, nil)),
+			chat("fin", askDocs),
 		},
-		HandlerOn: ir.HandlerOn{Exit: new(chat("dup", ir.MCPServer{Connection: "docs", Tools: []string{"search", "read"}, Unattended: []string{"read"}}))},
+		HandlerOn: ir.HandlerOn{
+			Exit:    new(chat("dup", docsWith([]string{"search", "read"}, []string{"read"}))),
+			Success: new(chat("pick", docsWith([]string{"search"}, nil))),
+			Failure: new(chat("clash", docsWith([]string{"search"}, nil))),
+			Abort:   new(chat("fin", askDocs)),
+		},
 		LocalDAGs: map[string]*ir.DAG{"child": {Name: "child", Labels: ops, Steps: []ir.Step{chat("ask", askDocs)}}},
 	}
 	now := time.Now().UTC()
@@ -164,15 +220,15 @@ func newMCPRun(t *testing.T, opts mcpRunOptions) *mcpRun {
 			{Name: "read", InputSchema: json.RawMessage(`{"type":"object"}`), Hash: "h2"},
 			{Name: "delete", InputSchema: json.RawMessage(`{"type":"object"}`), Hash: "h3"},
 		}}},
-		attempt: attempt, dag: dag, docsID: docsID,
+		conns: conns, attempt: attempt, dag: dag, docs: docs,
 		caller: &coordinatorv1.MCPCaller{
 			WorkerId: "worker-1", AttemptKey: attemptKey, AttemptId: attempt.ID(), ClaimToken: "claim-1",
 			DagName: dag.Name, StepName: "ask",
 		},
 	}
-	run.writeStep(t, ir.NodeRunning)
-	leases := store.NewDAGRunLeaseStore(testutil.NewMemoryBackend().Collection(persis.CollectionDAGRunLeases))
-	require.NoError(t, leases.Upsert(ctx, dispatch.DAGRunLease{
+	run.writeStatus(t, ir.NodeRunning, nil, nil)
+	run.leases = store.NewDAGRunLeaseStore(testutil.NewMemoryBackend().Collection(persis.CollectionDAGRunLeases))
+	require.NoError(t, run.leases.Upsert(ctx, dispatch.DAGRunLease{
 		AttemptKey: attemptKey, AttemptID: attempt.ID(), WorkerID: "worker-1",
 		DAGRun: ir.DAGRunRef{Name: dag.Name, ID: "run-1"}, Root: ir.DAGRunRef{Name: dag.Name, ID: "run-1"},
 		ClaimToken: "claim-1", ClaimedAt: now.UnixMilli(), LastHeartbeatAt: now.UnixMilli(),
@@ -181,7 +237,7 @@ func newMCPRun(t *testing.T, opts mcpRunOptions) *mcpRun {
 		ConnectionStore:     conns,
 		ConnectionsEnabled:  !opts.connectionsOff,
 		DAGRunRepository:    repo,
-		DAGRunLeaseStore:    leases,
+		DAGRunLeaseStore:    run.leases,
 		StaleLeaseThreshold: time.Minute,
 	}
 	if !opts.noGateway {
@@ -194,17 +250,22 @@ func newMCPRun(t *testing.T, opts mcpRunOptions) *mcpRun {
 	return run
 }
 
-// writeStep writes the attempt's status, running, with each step of the DAG
-// at status.
-func (r *mcpRun) writeStep(t *testing.T, status ir.NodeStatus) {
+// writeStatus writes the attempt's status, running, with each step of the
+// DAG at status unless steps gives it another, and with onAbort as the node
+// of the abort handler.
+func (r *mcpRun) writeStatus(t *testing.T, status ir.NodeStatus, steps map[string]ir.NodeStatus, onAbort *ir.Node) {
 	t.Helper()
 	var nodes []*ir.Node
 	for _, step := range r.dag.Steps {
-		nodes = append(nodes, &ir.Node{Step: step, Status: status})
+		s, ok := steps[step.Name]
+		if !ok {
+			s = status
+		}
+		nodes = append(nodes, &ir.Node{Step: step, Status: s})
 	}
 	require.NoError(t, r.attempt.Write(context.Background(), ir.DAGRunStatus{
 		Name: r.dag.Name, DAGRunID: "run-1", AttemptID: r.attempt.ID(), AttemptKey: r.caller.AttemptKey,
-		Status: ir.Running, Nodes: nodes,
+		Status: ir.Running, Nodes: nodes, OnAbort: onAbort,
 	}))
 }
 
@@ -217,6 +278,11 @@ func (r *mcpRun) as(change func(*coordinatorv1.MCPCaller)) *coordinatorv1.MCPCal
 	return caller
 }
 
+// step returns the caller of the run's attempt as the step named name.
+func (r *mcpRun) step(name string) *coordinatorv1.MCPCaller {
+	return r.as(func(c *coordinatorv1.MCPCaller) { c.StepName = name })
+}
+
 func (r *mcpRun) list(t *testing.T, caller *coordinatorv1.MCPCaller, conn, cursor string) *coordinatorv1.ListMCPToolsResponse {
 	t.Helper()
 	resp, err := r.handler.ListMCPTools(context.Background(), &coordinatorv1.ListMCPToolsRequest{Caller: caller, Connection: conn, Cursor: cursor})
@@ -226,59 +292,90 @@ func (r *mcpRun) list(t *testing.T, caller *coordinatorv1.MCPCaller, conn, curso
 
 func (r *mcpRun) call(t *testing.T, caller *coordinatorv1.MCPCaller, tool string) *coordinatorv1.CallMCPToolResponse {
 	t.Helper()
+	resp, err := r.handler.CallMCPTool(context.Background(), r.callRequest(caller, tool))
+	require.NoError(t, err)
+	return resp
+}
+
+func (r *mcpRun) callRequest(caller *coordinatorv1.MCPCaller, tool string) *coordinatorv1.CallMCPToolRequest {
+	return &coordinatorv1.CallMCPToolRequest{
+		Caller: caller, Connection: "docs", ConnectionId: r.docs.ID, Generation: 3, Tool: tool, Arguments: []byte(`{"q":"notes"}`),
+	}
+}
+
+func (r *mcpRun) check(t *testing.T, generation int64) *coordinatorv1.CallMCPToolResponse {
+	t.Helper()
 	resp, err := r.handler.CallMCPTool(context.Background(), &coordinatorv1.CallMCPToolRequest{
-		Caller: caller, Connection: "docs", ConnectionId: r.docsID, Generation: 3, Tool: tool, Arguments: []byte(`{"q":"notes"}`),
+		Caller: r.caller, Connection: "docs", ConnectionId: r.docs.ID, Generation: generation, CheckOnly: true,
 	})
 	require.NoError(t, err)
 	return resp
 }
 
+// toolNames returns the name of each tool of resp, with "+unattended" for one
+// that every step of the name lets run unattended.
+func toolNames(resp *coordinatorv1.ListMCPToolsResponse) []string {
+	var names []string
+	for _, tool := range resp.GetTools() {
+		name := tool.GetName()
+		if tool.GetUnattended() {
+			name += "+unattended"
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
 // A step on a worker lists the tools of its mcp connection through the
 // coordinator, bound to the connection and its generation, and calls a tool
-// that it lets run unattended (Spec 095 "On a Worker").
+// that it lets run unattended (Spec 095 "On a Worker"). A check-only request
+// checks the connection and sends nothing.
 func TestMCPGatewayListAndCall(t *testing.T) {
 	t.Parallel()
 	r := newMCPRun(t, mcpRunOptions{})
 
 	listed := r.list(t, r.caller, "docs", "")
 	require.Nil(t, listed.GetError())
-	assert.Equal(t, r.docsID, listed.GetConnectionId())
+	assert.Equal(t, r.docs.ID, listed.GetConnectionId())
 	assert.EqualValues(t, 3, listed.GetGeneration())
 	assert.Empty(t, listed.GetNextCursor())
-	require.Len(t, listed.GetTools(), 3)
-	assert.Equal(t, "search", listed.GetTools()[0].GetName())
+	assert.Equal(t, []string{"search+unattended", "read", "delete"}, toolNames(listed))
 	assert.Equal(t, "h1", listed.GetTools()[0].GetHash())
 
 	called := r.call(t, r.caller, "search")
 	require.Nil(t, called.GetError())
 	assert.Equal(t, "result of search", called.GetText())
 	assert.Equal(t, []string{`ask search {"q":"notes"}`}, r.gateway.sent())
+	assert.Nil(t, r.check(t, 3).GetError())
 
 	// A call is refused, and never sent, for a tool that unattended does not
 	// name, and for a connection replaced or rotated since the attempt
 	// started.
 	assert.Equal(t, string(runctx.MCPApprovalRequired), r.call(t, r.caller, "delete").GetError().GetOutcome())
-	replaced, err := r.handler.CallMCPTool(context.Background(), &coordinatorv1.CallMCPToolRequest{
-		Caller: r.caller, Connection: "docs", ConnectionId: "an-older-connection", Generation: 3, Tool: "search",
-	})
+	replaced := r.callRequest(r.caller, "search")
+	replaced.ConnectionId = "an-older-connection"
+	resp, err := r.handler.CallMCPTool(context.Background(), replaced)
 	require.NoError(t, err)
-	assert.Equal(t, string(runctx.MCPConnectionChanged), replaced.GetError().GetOutcome())
-	r.gateway.setCatalog(connection.Catalog{Generation: 4})
+	assert.Equal(t, string(runctx.MCPConnectionChanged), resp.GetError().GetOutcome())
+	r.gateway.update(func(g *fakeMCPGateway) { g.catalog.Generation = 4 })
 	assert.Equal(t, string(runctx.MCPConnectionChanged), r.call(t, r.caller, "search").GetError().GetOutcome())
+	assert.Equal(t, string(runctx.MCPConnectionChanged), r.check(t, 3).GetError().GetOutcome())
 	assert.Len(t, r.gateway.sent(), 1)
 }
 
 // The coordinator refuses a listing with connection_forbidden for a caller
 // without the attempt's lease or claim token, a step that does not name the
-// connection, a step of a child DAG in the process of its parent, and a
-// server on the coordinator's host, and while connections are off. Without
-// a gateway it refuses with gateway_unavailable.
+// connection, a step that the attempt does not report running, a step of a
+// child DAG in the process of its parent, and a server on the coordinator's
+// host, and while connections are off. Without a gateway it refuses with
+// gateway_unavailable.
 func TestMCPGatewayRefusals(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name    string
 		opts    mcpRunOptions
 		caller  func(*coordinatorv1.MCPCaller)
+		steps   map[string]ir.NodeStatus
 		conn    string
 		outcome runctx.MCPOutcome
 		message string
@@ -289,6 +386,10 @@ func TestMCPGatewayRefusals(t *testing.T) {
 			message: `does not name the connection "docs" in mcp_servers`},
 		{name: "NoStep", caller: func(c *coordinatorv1.MCPCaller) { c.StepName = "missing" }, outcome: runctx.MCPConnectionForbidden,
 			message: `has no step "missing"`},
+		{name: "StepEnded", steps: map[string]ir.NodeStatus{"ask": ir.NodeSucceeded}, outcome: runctx.MCPConnectionForbidden,
+			message: `reports no running step "ask"`},
+		{name: "StepNotStarted", steps: map[string]ir.NodeStatus{"ask": ir.NodeNotStarted}, outcome: runctx.MCPConnectionForbidden,
+			message: `reports no running step "ask"`},
 		{name: "ChildInProcess", caller: func(c *coordinatorv1.MCPCaller) { c.DagName = "child" }, outcome: runctx.MCPConnectionForbidden,
 			message: "worker_selector"},
 		{name: "LocalServer", caller: func(c *coordinatorv1.MCPCaller) { c.StepName = "local" }, conn: "local",
@@ -300,6 +401,10 @@ func TestMCPGatewayRefusals(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			r := newMCPRun(t, tt.opts)
+			coordinator.SetMCPStepWaitForTest(r.handler, 50*time.Millisecond)
+			if tt.steps != nil {
+				r.writeStatus(t, ir.NodeRunning, tt.steps, nil)
+			}
 			conn := tt.conn
 			if conn == "" {
 				conn = "docs"
@@ -315,39 +420,81 @@ func TestMCPGatewayRefusals(t *testing.T) {
 	}
 }
 
-// Steps of one name get the tools and the unattended names that all of them
-// allow, since a request cannot tell which one sent it.
+// Steps of one name get the tools that all of them offer, unattended where
+// all of them let it run so, since a request cannot tell which one sent
+// it. Steps of one name that name a tool that another does not offer fail
+// the listing.
 func TestMCPGatewayStepsOfOneName(t *testing.T) {
 	t.Parallel()
 	r := newMCPRun(t, mcpRunOptions{})
-	dup := r.as(func(c *coordinatorv1.MCPCaller) { c.StepName = "dup" })
 
-	assert.Nil(t, r.call(t, dup, "read").GetError())
-	assert.Equal(t, string(runctx.MCPApprovalRequired), r.call(t, dup, "search").GetError().GetOutcome())
-	assert.Equal(t, string(runctx.MCPToolNotOffered), r.call(t, dup, "delete").GetError().GetOutcome())
+	assert.Equal(t, []string{"search", "read+unattended"}, toolNames(r.list(t, r.step("dup"), "docs", "")))
+	assert.Nil(t, r.call(t, r.step("dup"), "read").GetError())
+	assert.Equal(t, string(runctx.MCPApprovalRequired), r.call(t, r.step("dup"), "search").GetError().GetOutcome())
+	assert.Equal(t, string(runctx.MCPToolNotOffered), r.call(t, r.step("dup"), "delete").GetError().GetOutcome())
 	assert.Equal(t, []string{`dup read {"q":"notes"}`}, r.gateway.sent())
+
+	assert.Equal(t, []string{"search"}, toolNames(r.list(t, r.step("pick"), "docs", "")))
+	clash := r.list(t, r.step("clash"), "docs", "")
+	require.NotNil(t, clash.GetError())
+	assert.Contains(t, clash.GetError().GetMessage(), `the steps named "clash" do not all offer the tool "read"`)
 }
 
-// A catalog over the page size comes in pages of at most 4 MiB, and a
-// listing whose catalog changes between its pages starts again.
+// A handler that runs serves its requests while a finished step of its name
+// does not, and a step whose start the worker reports late gets its listing
+// once the report comes.
+func TestMCPGatewayRunningStep(t *testing.T) {
+	t.Parallel()
+	r := newMCPRun(t, mcpRunOptions{})
+	fin := r.dag.HandlerOn.Abort
+	r.writeStatus(t, ir.NodeRunning, map[string]ir.NodeStatus{"fin": ir.NodeSucceeded}, &ir.Node{Step: *fin, Status: ir.NodeRunning})
+	assert.Nil(t, r.list(t, r.step("fin"), "docs", "").GetError())
+
+	r.writeStatus(t, ir.NodeRunning, map[string]ir.NodeStatus{"ask": ir.NodeNotStarted}, nil)
+	listed := make(chan *coordinatorv1.ListMCPToolsResponse, 1)
+	go func() {
+		resp, _ := r.handler.ListMCPTools(context.Background(), &coordinatorv1.ListMCPToolsRequest{Caller: r.caller, Connection: "docs"})
+		listed <- resp
+	}()
+	time.Sleep(100 * time.Millisecond)
+	r.writeStatus(t, ir.NodeRunning, nil, nil)
+	select {
+	case resp := <-listed:
+		assert.Nil(t, resp.GetError())
+	case <-time.After(10 * time.Second):
+		t.Fatal("the listing did not end")
+	}
+}
+
+// A catalog over the page size comes in pages of at most 4 MiB, all fields
+// included, and a listing whose catalog changes between its pages starts
+// again.
 func TestMCPGatewayPages(t *testing.T) {
 	t.Parallel()
 	r := newMCPRun(t, mcpRunOptions{})
+	_, err := r.conns.UpdateTokenState(context.Background(), r.docs, func(st *connection.TokenState) error {
+		st.Status, st.Generation, st.Account = connection.TokenStatusConnected, 3, strings.Repeat("a", 512<<10)
+		return nil
+	})
+	require.NoError(t, err)
 	description := strings.Repeat("d", 60<<10)
 	var tools []connection.Tool
 	for i := range 160 {
 		tools = append(tools, connection.Tool{Name: fmt.Sprintf("tool%d", i), Description: description, Hash: "h"})
 	}
 	listedAt := time.Now()
-	r.gateway.setCatalog(connection.Catalog{ListedAt: listedAt, Generation: 3, Tools: tools})
+	r.gateway.update(func(g *fakeMCPGateway) {
+		g.catalog = connection.Catalog{ListedAt: listedAt, Generation: 3, Tools: tools}
+	})
 
 	var names []string
 	cursor, pages := "", 0
 	for {
-		resp := r.list(t, r.caller, "docs", cursor)
+		resp := r.list(t, r.step("all"), "docs", cursor)
 		require.Nil(t, resp.GetError())
 		require.False(t, resp.GetRestart())
 		assert.LessOrEqual(t, proto.Size(resp), 4<<20)
+		assert.Equal(t, cursor == "", resp.GetAccount() != "", "only the first page has the account")
 		for _, tool := range resp.GetTools() {
 			names = append(names, tool.GetName())
 		}
@@ -360,27 +507,51 @@ func TestMCPGatewayPages(t *testing.T) {
 	assert.Equal(t, "tool159", names[159])
 	assert.Equal(t, 3, pages)
 
-	first := r.list(t, r.caller, "docs", "")
+	first := r.list(t, r.step("all"), "docs", "")
 	require.NotEmpty(t, first.GetNextCursor())
-	r.gateway.setCatalog(connection.Catalog{ListedAt: listedAt.Add(time.Minute), Generation: 3, Tools: tools})
-	assert.True(t, r.list(t, r.caller, "docs", first.GetNextCursor()).GetRestart())
+	r.gateway.update(func(g *fakeMCPGateway) { g.catalog.ListedAt = listedAt.Add(time.Minute) })
+	assert.True(t, r.list(t, r.step("all"), "docs", first.GetNextCursor()).GetRestart())
 }
 
-// A call ends with connection_forbidden when its step ends while it runs.
+// The account of a listing has each stored value of the connection removed,
+// and is empty when the stored credential is of another generation than the
+// catalog.
+func TestMCPGatewayAccount(t *testing.T) {
+	t.Parallel()
+	r := newMCPRun(t, mcpRunOptions{})
+	const secret = "docs-static-secret-token"
+	update := func(generation int64) {
+		_, err := r.conns.UpdateTokenState(context.Background(), r.docs, func(st *connection.TokenState) error {
+			st.Status, st.Generation, st.Account = connection.TokenStatusConnected, generation, "bot "+secret
+			st.StaticCredential = &connection.StaticCredential{Resource: r.docs.Resource, Token: secret}
+			return nil
+		})
+		require.NoError(t, err)
+	}
+	update(3)
+	account := r.list(t, r.caller, "docs", "").GetAccount()
+	assert.True(t, strings.HasPrefix(account, "bot "), account)
+	assert.NotContains(t, account, secret)
+
+	update(4)
+	assert.Empty(t, r.list(t, r.caller, "docs", "").GetAccount())
+}
+
+// A call ends with connection_forbidden when its step ends while it runs,
+// and a call that waited for its turn is refused, and not sent, when the
+// step ended meanwhile.
 func TestMCPGatewayStepEndsDuringCall(t *testing.T) {
 	t.Parallel()
 	r := newMCPRun(t, mcpRunOptions{recheck: 20 * time.Millisecond})
-	r.gateway.block = make(chan struct{})
+	block := make(chan struct{})
+	r.gateway.update(func(g *fakeMCPGateway) { g.block = block })
 	answered := make(chan *coordinatorv1.CallMCPToolResponse, 1)
 	go func() {
-		resp, _ := r.handler.CallMCPTool(context.Background(), &coordinatorv1.CallMCPToolRequest{
-			Caller: r.caller, Connection: "docs", ConnectionId: r.docsID, Generation: 3, Tool: "search",
-		})
+		resp, _ := r.handler.CallMCPTool(context.Background(), r.callRequest(r.caller, "search"))
 		answered <- resp
 	}()
 	require.Eventually(t, func() bool { return len(r.gateway.sent()) == 1 }, 5*time.Second, 10*time.Millisecond)
-	r.writeStep(t, ir.NodeSucceeded)
-
+	r.writeStatus(t, ir.NodeSucceeded, nil, nil)
 	select {
 	case resp := <-answered:
 		assert.Equal(t, string(runctx.MCPConnectionForbidden), resp.GetError().GetOutcome())
@@ -389,8 +560,40 @@ func TestMCPGatewayStepEndsDuringCall(t *testing.T) {
 	}
 }
 
+// A call queued behind another is checked again when its turn comes.
+func TestMCPGatewayQueuedCall(t *testing.T) {
+	t.Parallel()
+	r := newMCPRun(t, mcpRunOptions{})
+	block := make(chan struct{})
+	r.gateway.update(func(g *fakeMCPGateway) { g.block = block })
+	answers := make(chan *coordinatorv1.CallMCPToolResponse, 2)
+	send := func() {
+		resp, _ := r.handler.CallMCPTool(context.Background(), r.callRequest(r.caller, "search"))
+		answers <- resp
+	}
+	go send()
+	require.Eventually(t, func() bool { return len(r.gateway.sent()) == 1 }, 5*time.Second, 10*time.Millisecond)
+	go send()
+	// The second call passed its first checks and waits for its turn.
+	time.Sleep(200 * time.Millisecond)
+	r.writeStatus(t, ir.NodeSucceeded, nil, nil)
+	close(block)
+
+	var outcomes []string
+	for range 2 {
+		select {
+		case resp := <-answers:
+			outcomes = append(outcomes, resp.GetError().GetOutcome())
+		case <-time.After(10 * time.Second):
+			t.Fatal("a call did not end")
+		}
+	}
+	assert.ElementsMatch(t, []string{"", string(runctx.MCPConnectionForbidden)}, outcomes)
+	assert.Len(t, r.gateway.sent(), 1)
+}
+
 // A listing or a call that needs a new session while the coordinator has
-// its most open gets gateway_busy; one that an open session serves does
+// its most in use gets gateway_busy; one that an open session serves does
 // not.
 func TestMCPGatewayBusy(t *testing.T) {
 	t.Parallel()
@@ -398,22 +601,60 @@ func TestMCPGatewayBusy(t *testing.T) {
 	coordinator.SetMCPSessionLimitForTest(r.handler, 1)
 
 	require.Nil(t, r.list(t, r.caller, "docs", "").GetError())
-	dup := r.as(func(c *coordinatorv1.MCPCaller) { c.StepName = "dup" })
-	assert.Equal(t, string(runctx.MCPGatewayBusy), r.call(t, dup, "read").GetError().GetOutcome())
+	assert.Equal(t, string(runctx.MCPGatewayBusy), r.call(t, r.step("dup"), "read").GetError().GetOutcome())
 	assert.Nil(t, r.call(t, r.caller, "search").GetError())
 }
 
-// The dialer of the coordinator's MCP gateway refuses an address of its own
-// host.
+// A session unused for the idle time leaves its room to others but stays
+// open, keeping the tokens that it sent removed, until the lease of its
+// attempt is gone.
+func TestMCPGatewayIdleSession(t *testing.T) {
+	t.Parallel()
+	r := newMCPRun(t, mcpRunOptions{})
+	coordinator.SetMCPSessionLimitForTest(r.handler, 1)
+	coordinator.SetMCPSessionIdleForTest(r.handler, 20*time.Millisecond)
+
+	require.Nil(t, r.list(t, r.caller, "docs", "").GetError())
+	require.Eventually(t, func() bool { return r.call(t, r.step("dup"), "read").GetError() == nil }, 5*time.Second, 20*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	require.Nil(t, r.list(t, r.caller, "docs", "").GetError())
+	started, ended := r.gateway.counts()
+	assert.Equal(t, 2, started, "the step ask keeps its session")
+	assert.Zero(t, ended)
+
+	require.NoError(t, r.leases.Delete(context.Background(), r.caller.AttemptKey))
+	require.Eventually(t, func() bool { _, ended := r.gateway.counts(); return ended == 2 }, 5*time.Second, 20*time.Millisecond)
+}
+
+// A call whose answer is over 8 MiB gets result_too_large, and a listing or
+// a call that dials an address of the coordinator's host gets
+// connection_forbidden.
+func TestMCPGatewayCallFailures(t *testing.T) {
+	t.Parallel()
+	r := newMCPRun(t, mcpRunOptions{})
+	r.gateway.update(func(g *fakeMCPGateway) { g.result = strings.Repeat("x", 8<<20) })
+	assert.Equal(t, string(runctx.MCPResultTooLarge), r.call(t, r.caller, "search").GetError().GetOutcome())
+
+	refused := fmt.Errorf("connection %q: %w", "docs", mcpprobe.ErrAddressRefused)
+	r.gateway.update(func(g *fakeMCPGateway) { g.result, g.callErr, g.listErr = "", refused, refused })
+	assert.Equal(t, string(runctx.MCPConnectionForbidden), r.call(t, r.caller, "search").GetError().GetOutcome())
+	assert.Equal(t, string(runctx.MCPConnectionForbidden), r.list(t, r.caller, "docs", "").GetError().GetOutcome())
+}
+
+// The dialer of the coordinator's MCP gateway refuses a name or an address
+// of its own host.
 func TestDialMCPServerLocal(t *testing.T) {
 	t.Parallel()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	conn, err := coordinator.DialMCPServer(context.Background(), "tcp", listener.Addr().String())
-	if conn != nil {
-		_ = conn.Close()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	require.NoError(t, err)
+	for _, host := range []string{"127.0.0.1", "localhost"} {
+		conn, err := coordinator.DialMCPServer(context.Background(), "tcp", net.JoinHostPort(host, port))
+		if conn != nil {
+			_ = conn.Close()
+		}
+		assert.True(t, errors.Is(err, mcpprobe.ErrAddressRefused), "%s: %v", host, err)
 	}
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "loopback or unspecified")
 }

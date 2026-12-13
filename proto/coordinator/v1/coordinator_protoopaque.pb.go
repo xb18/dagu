@@ -12686,8 +12686,9 @@ func (b0 ListMCPToolsRequest_builder) Build() *ListMCPToolsRequest {
 	return m0
 }
 
-// ListMCPToolsResponse is one page of at most 4 MiB. Every page of a listing
-// comes from one catalog of one credential generation.
+// ListMCPToolsResponse is one page of at most 4 MiB, all fields included.
+// Every page of a listing comes from one catalog of one credential
+// generation.
 type ListMCPToolsResponse struct {
 	state                   protoimpl.MessageState `protogen:"opaque.v1"`
 	xxx_hidden_Error        *MCPGatewayError       `protobuf:"bytes,1,opt,name=error,proto3"`
@@ -12865,6 +12866,7 @@ type MCPTool struct {
 	xxx_hidden_InputSchema []byte                 `protobuf:"bytes,3,opt,name=input_schema,json=inputSchema,proto3"`
 	xxx_hidden_Annotations []byte                 `protobuf:"bytes,4,opt,name=annotations,proto3"`
 	xxx_hidden_Hash        string                 `protobuf:"bytes,5,opt,name=hash,proto3"`
+	xxx_hidden_Unattended  bool                   `protobuf:"varint,6,opt,name=unattended,proto3"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -12929,6 +12931,13 @@ func (x *MCPTool) GetHash() string {
 	return ""
 }
 
+func (x *MCPTool) GetUnattended() bool {
+	if x != nil {
+		return x.xxx_hidden_Unattended
+	}
+	return false
+}
+
 func (x *MCPTool) SetName(v string) {
 	x.xxx_hidden_Name = v
 }
@@ -12955,6 +12964,10 @@ func (x *MCPTool) SetHash(v string) {
 	x.xxx_hidden_Hash = v
 }
 
+func (x *MCPTool) SetUnattended(v bool) {
+	x.xxx_hidden_Unattended = v
+}
+
 type MCPTool_builder struct {
 	_ [0]func() // Prevents comparability and use of unkeyed literals for the builder.
 
@@ -12963,6 +12976,7 @@ type MCPTool_builder struct {
 	InputSchema []byte
 	Annotations []byte
 	Hash        string
+	Unattended  bool
 }
 
 func (b0 MCPTool_builder) Build() *MCPTool {
@@ -12974,6 +12988,7 @@ func (b0 MCPTool_builder) Build() *MCPTool {
 	x.xxx_hidden_InputSchema = b.InputSchema
 	x.xxx_hidden_Annotations = b.Annotations
 	x.xxx_hidden_Hash = b.Hash
+	x.xxx_hidden_Unattended = b.Unattended
 	return m0
 }
 
@@ -12986,6 +13001,7 @@ type CallMCPToolRequest struct {
 	xxx_hidden_Generation   int64                  `protobuf:"varint,4,opt,name=generation,proto3"`
 	xxx_hidden_Tool         string                 `protobuf:"bytes,5,opt,name=tool,proto3"`
 	xxx_hidden_Arguments    []byte                 `protobuf:"bytes,6,opt,name=arguments,proto3"`
+	xxx_hidden_CheckOnly    bool                   `protobuf:"varint,7,opt,name=check_only,json=checkOnly,proto3"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -13057,6 +13073,13 @@ func (x *CallMCPToolRequest) GetArguments() []byte {
 	return nil
 }
 
+func (x *CallMCPToolRequest) GetCheckOnly() bool {
+	if x != nil {
+		return x.xxx_hidden_CheckOnly
+	}
+	return false
+}
+
 func (x *CallMCPToolRequest) SetCaller(v *MCPCaller) {
 	x.xxx_hidden_Caller = v
 }
@@ -13084,6 +13107,10 @@ func (x *CallMCPToolRequest) SetArguments(v []byte) {
 	x.xxx_hidden_Arguments = v
 }
 
+func (x *CallMCPToolRequest) SetCheckOnly(v bool) {
+	x.xxx_hidden_CheckOnly = v
+}
+
 func (x *CallMCPToolRequest) HasCaller() bool {
 	if x == nil {
 		return false
@@ -13104,6 +13131,9 @@ type CallMCPToolRequest_builder struct {
 	Generation   int64
 	Tool         string
 	Arguments    []byte
+	// Set to check only that the connection and its generation still hold, as
+	// before a call; tool and arguments are then empty, and nothing is sent.
+	CheckOnly bool
 }
 
 func (b0 CallMCPToolRequest_builder) Build() *CallMCPToolRequest {
@@ -13116,9 +13146,11 @@ func (b0 CallMCPToolRequest_builder) Build() *CallMCPToolRequest {
 	x.xxx_hidden_Generation = b.Generation
 	x.xxx_hidden_Tool = b.Tool
 	x.xxx_hidden_Arguments = b.Arguments
+	x.xxx_hidden_CheckOnly = b.CheckOnly
 	return m0
 }
 
+// CallMCPToolResponse is at most 8 MiB.
 type CallMCPToolResponse struct {
 	state                        protoimpl.MessageState `protogen:"opaque.v1"`
 	xxx_hidden_Error             *MCPGatewayError       `protobuf:"bytes,1,opt,name=error,proto3"`
@@ -13938,13 +13970,16 @@ const file_proto_coordinator_v1_coordinator_proto_rawDesc = "" +
 	"generation\x18\x06 \x01(\x03R\n" +
 	"generation\x12\x15\n" +
 	"\x06age_ms\x18\a \x01(\x03R\x05ageMs\x12\x18\n" +
-	"\aaccount\x18\b \x01(\tR\aaccount\"\x98\x01\n" +
+	"\aaccount\x18\b \x01(\tR\aaccount\"\xb8\x01\n" +
 	"\aMCPTool\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12!\n" +
 	"\finput_schema\x18\x03 \x01(\fR\vinputSchema\x12 \n" +
 	"\vannotations\x18\x04 \x01(\fR\vannotations\x12\x12\n" +
-	"\x04hash\x18\x05 \x01(\tR\x04hash\"\xde\x01\n" +
+	"\x04hash\x18\x05 \x01(\tR\x04hash\x12\x1e\n" +
+	"\n" +
+	"unattended\x18\x06 \x01(\bR\n" +
+	"unattended\"\xfd\x01\n" +
 	"\x12CallMCPToolRequest\x121\n" +
 	"\x06caller\x18\x01 \x01(\v2\x19.coordinator.v1.MCPCallerR\x06caller\x12\x1e\n" +
 	"\n" +
@@ -13955,7 +13990,9 @@ const file_proto_coordinator_v1_coordinator_proto_rawDesc = "" +
 	"generation\x18\x04 \x01(\x03R\n" +
 	"generation\x12\x12\n" +
 	"\x04tool\x18\x05 \x01(\tR\x04tool\x12\x1c\n" +
-	"\targuments\x18\x06 \x01(\fR\targuments\"\xaa\x01\n" +
+	"\targuments\x18\x06 \x01(\fR\targuments\x12\x1d\n" +
+	"\n" +
+	"check_only\x18\a \x01(\bR\tcheckOnly\"\xaa\x01\n" +
 	"\x13CallMCPToolResponse\x125\n" +
 	"\x05error\x18\x01 \x01(\v2\x1f.coordinator.v1.MCPGatewayErrorR\x05error\x12\x12\n" +
 	"\x04text\x18\x02 \x01(\tR\x04text\x12-\n" +

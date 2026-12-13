@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -26,6 +25,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/connection"
 	"github.com/dagucloud/dagu/v2/internal/connection/broker"
+	"github.com/dagucloud/dagu/v2/internal/connection/mcpclient/mcpprobe"
 	"github.com/dagucloud/dagu/v2/internal/connection/toolcatalog"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
@@ -56,6 +56,14 @@ const (
 	mcpPageBytes = 4 << 20
 	// mcpCallTimeout bounds a call at the coordinator.
 	mcpCallTimeout = 35 * time.Second
+	// mcpReplyBytes bounds the answer of a call.
+	mcpReplyBytes = 8 << 20
+	// mcpStartWait bounds the wait of a request for the report that its
+	// step runs, and mcpStartPoll is how often the status is read meanwhile.
+	mcpStartWait = 10 * time.Second
+	mcpStartPoll = 250 * time.Millisecond
+	// mcpLeaseCheckTimeout bounds the read of the lease of an idle session.
+	mcpLeaseCheckTimeout = 10 * time.Second
 )
 
 // MCPGatewayClient carries the listings and calls of the MCP gateway of a
@@ -139,43 +147,87 @@ func mcpIdentity(caller *coordinatorv1.MCPCaller) relayIdentity {
 	}
 }
 
-// ListMCPTools answers one page of the tool catalog of a connection that the
-// caller's step names in mcp_servers. A failure is an MCPGatewayError of the
-// answer.
+// ListMCPTools answers one page of the tools of a connection that the
+// caller's step names in mcp_servers: those that every step of the name
+// offers. A failure is an MCPGatewayError of the answer.
 func (h *Handler) ListMCPTools(ctx context.Context, req *coordinatorv1.ListMCPToolsRequest) (*coordinatorv1.ListMCPToolsResponse, error) {
 	ctx, auth, refusal := h.authorizeMCP(ctx, mcpIdentity(req.GetCaller()), req.GetConnection())
 	if refusal != nil {
 		return &coordinatorv1.ListMCPToolsResponse{Error: refusal}, nil
 	}
-	session, release, refusal := h.mcpSession(ctx, auth)
+	session, release, refusal := h.mcpSession(auth)
 	if refusal != nil {
 		return &coordinatorv1.ListMCPToolsResponse{Error: refusal}, nil
 	}
 	defer release()
-	ctx, refused := withLocalDialGuard(ctx)
 	catalog, err := session.attempt.Tools(ctx, auth.conn)
-	if refused.Load() {
-		return &coordinatorv1.ListMCPToolsResponse{Error: errLocalServer(auth.conn)}, nil
-	}
 	if err != nil {
 		return &coordinatorv1.ListMCPToolsResponse{Error: mcpFailure(err, "")}, nil
 	}
-	resp := mcpPage(auth.conn, catalog, req.GetCursor())
-	if req.GetCursor() == "" {
-		resp.Account = h.connectionAccount(ctx, auth.conn)
+	tools, refusal := mcpOffered(auth, catalog)
+	if refusal != nil {
+		return &coordinatorv1.ListMCPToolsResponse{Error: refusal}, nil
 	}
-	return resp, nil
+	var account string
+	if req.GetCursor() == "" {
+		account = h.mcpAccount(ctx, auth.conn, catalog.Generation)
+	}
+	return mcpPage(auth.conn, catalog, tools, account, req.GetCursor()), nil
 }
 
-// mcpPage returns the page of catalog that cursor starts, or a restart when
-// cursor comes from another catalog of conn.
-func mcpPage(conn *connection.Connection, catalog *connection.Catalog, cursor string) *coordinatorv1.ListMCPToolsResponse {
+// mcpOffered returns the tools of catalog that every entry of auth offers,
+// each unattended when every entry lets it run unattended, since a request
+// cannot tell which step of the name sent it. A name that an entry gives
+// and catalog lacks, or that another entry does not offer, fails the
+// listing, as the step's own check at its start would.
+func mcpOffered(auth *mcpAuth, catalog *connection.Catalog) ([]*coordinatorv1.MCPTool, *coordinatorv1.MCPGatewayError) {
+	offers := func(e ir.MCPServer, name string) bool { return e.Tools == nil || slices.Contains(e.Tools, name) }
+	for _, entry := range auth.entries {
+		for _, name := range slices.Concat(entry.Tools, entry.Unattended) {
+			if !slices.ContainsFunc(catalog.Tools, func(t connection.Tool) bool { return t.Name == name }) {
+				return nil, mcpStartError("mcp_servers: connection %q lists no tool %q", auth.conn.Name, name)
+			}
+			if slices.ContainsFunc(auth.entries, func(e ir.MCPServer) bool { return !offers(e, name) }) {
+				return nil, mcpStartError("mcp_servers: the steps named %q do not all offer the tool %q of connection %q; give each step a name of its own",
+					auth.id.stepName, name, auth.conn.Name)
+			}
+		}
+	}
+	var tools []*coordinatorv1.MCPTool
+	for _, tool := range catalog.Tools {
+		if slices.ContainsFunc(auth.entries, func(e ir.MCPServer) bool { return !offers(e, tool.Name) }) {
+			continue
+		}
+		tools = append(tools, &coordinatorv1.MCPTool{
+			Name: tool.Name, Description: tool.Description,
+			InputSchema: tool.InputSchema, Annotations: tool.Annotations, Hash: tool.Hash,
+			Unattended: !slices.ContainsFunc(auth.entries, func(e ir.MCPServer) bool { return !slices.Contains(e.Unattended, tool.Name) }),
+		})
+	}
+	return tools, nil
+}
+
+// mcpAccount returns the account of conn's credential of generation, with
+// each stored value removed, or "" when the stored credential is of another
+// generation.
+func (h *Handler) mcpAccount(ctx context.Context, conn *connection.Connection, generation int64) string {
+	state, err := h.connectionStore.TokenState(ctx, conn)
+	if err != nil || state.Generation != generation {
+		return ""
+	}
+	return toolcatalog.Account(conn, state)
+}
+
+// mcpPage returns the page of tools, those of catalog that the step offers,
+// that cursor starts, or a restart when cursor comes from another catalog
+// of conn. The first page carries account.
+func mcpPage(conn *connection.Connection, catalog *connection.Catalog, tools []*coordinatorv1.MCPTool, account, cursor string) *coordinatorv1.ListMCPToolsResponse {
 	revision := fmt.Sprintf("%s/%d/%d", conn.ID, catalog.Generation, catalog.ListedAt.UnixNano())
 	start := 0
 	if cursor != "" {
 		rev, offset, ok := strings.Cut(cursor, "@")
 		n, err := strconv.Atoi(offset)
-		if !ok || rev != revision || err != nil || n <= 0 || n > len(catalog.Tools) {
+		if !ok || rev != revision || err != nil || n <= 0 || n > len(tools) {
 			return &coordinatorv1.ListMCPToolsResponse{Restart: true}
 		}
 		start = n
@@ -184,31 +236,30 @@ func mcpPage(conn *connection.Connection, catalog *connection.Catalog, cursor st
 		ConnectionId: conn.ID,
 		Generation:   catalog.Generation,
 		AgeMs:        max(time.Since(catalog.ListedAt).Milliseconds(), 0),
+		Account:      account,
 	}
-	// The room left for the tools keeps space for the cursor and the
-	// framing of each tool.
+	// The room left for the tools keeps space for the cursor, its offset,
+	// and the framing of each field.
 	room := mcpPageBytes - proto.Size(resp) - len(revision) - 32
-	for i := start; i < len(catalog.Tools); i++ {
-		tool := catalog.Tools[i]
-		item := &coordinatorv1.MCPTool{
-			Name: tool.Name, Description: tool.Description,
-			InputSchema: tool.InputSchema, Annotations: tool.Annotations, Hash: tool.Hash,
-		}
-		size := proto.Size(item) + 8
+	for i := start; i < len(tools); i++ {
+		size := proto.Size(tools[i]) + 8
 		if i > start && size > room {
 			resp.NextCursor = revision + "@" + strconv.Itoa(i)
 			break
 		}
 		room -= size
-		resp.Tools = append(resp.Tools, item)
+		resp.Tools = append(resp.Tools, tools[i])
 	}
 	return resp
 }
 
 // CallMCPTool sends one tool call of the caller's step to the server of a
-// connection that the step names in mcp_servers, and answers its result.
-// Each request has a line in the process log.
+// connection that the step names in mcp_servers, and answers its result, or
+// only checks the connection. Each call has a line in the process log.
 func (h *Handler) CallMCPTool(ctx context.Context, req *coordinatorv1.CallMCPToolRequest) (*coordinatorv1.CallMCPToolResponse, error) {
+	if req.GetCheckOnly() {
+		return h.checkMCPConnection(ctx, req), nil
+	}
 	start := time.Now()
 	resp, auth := h.callMCPTool(ctx, req)
 	outcome := "ok"
@@ -238,6 +289,30 @@ func (h *Handler) CallMCPTool(ctx context.Context, req *coordinatorv1.CallMCPToo
 	return resp, nil
 }
 
+// checkMCPConnection answers whether the connection of req and its
+// generation still hold, reading the stored state and sending nothing.
+func (h *Handler) checkMCPConnection(ctx context.Context, req *coordinatorv1.CallMCPToolRequest) *coordinatorv1.CallMCPToolResponse {
+	refuse := func(err *coordinatorv1.MCPGatewayError) *coordinatorv1.CallMCPToolResponse {
+		return &coordinatorv1.CallMCPToolResponse{Error: err}
+	}
+	ctx, auth, refusal := h.authorizeMCP(ctx, mcpIdentity(req.GetCaller()), req.GetConnection())
+	if refusal != nil {
+		return refuse(refusal)
+	}
+	if req.GetConnectionId() != auth.conn.ID {
+		return refuse(mcpConnectionChanged(auth.conn))
+	}
+	session, release, refusal := h.mcpSession(auth)
+	if refusal != nil {
+		return refuse(refusal)
+	}
+	defer release()
+	if err := session.attempt.Check(ctx, auth.conn, req.GetGeneration()); err != nil {
+		return refuse(mcpFailure(err, runctx.MCPUpstreamUnavailable))
+	}
+	return &coordinatorv1.CallMCPToolResponse{}
+}
+
 // callMCPTool runs a call, and returns its answer and, once the call passed
 // the checks of the caller, what they found.
 func (h *Handler) callMCPTool(ctx context.Context, req *coordinatorv1.CallMCPToolRequest) (*coordinatorv1.CallMCPToolResponse, *mcpAuth) {
@@ -262,10 +337,9 @@ func (h *Handler) callMCPTool(ctx context.Context, req *coordinatorv1.CallMCPToo
 			"the tool %q of connection %q is a write tool that unattended does not name", tool, auth.conn.Name)), auth
 	}
 	if req.GetConnectionId() != auth.conn.ID {
-		return refuse(mcpRefusal(runctx.MCPConnectionChanged,
-			"connection %q was rotated, reconnected, removed, or replaced since the attempt started", auth.conn.Name)), auth
+		return refuse(mcpConnectionChanged(auth.conn)), auth
 	}
-	session, release, refusal := h.mcpSession(ctx, auth)
+	session, release, refusal := h.mcpSession(auth)
 	if refusal != nil {
 		return refuse(refusal), auth
 	}
@@ -281,7 +355,10 @@ func (h *Handler) callMCPTool(ctx context.Context, req *coordinatorv1.CallMCPToo
 	case <-ctx.Done():
 		return refuse(mcpEndedCall(&ended)), auth
 	}
-	ctx, refused := withLocalDialGuard(ctx)
+	// A call that waited for its turn is checked again before it is sent.
+	if _, err := h.recheckMCP(ctx, auth); err != nil {
+		return refuse(mcpStatusRefusal(err)), auth
+	}
 	generation := req.GetGeneration()
 	err := session.attempt.Check(ctx, auth.conn, generation)
 	var res *runctx.MCPResult
@@ -291,12 +368,14 @@ func (h *Handler) callMCPTool(ctx context.Context, req *coordinatorv1.CallMCPToo
 	switch {
 	case ended.Load():
 		return refuse(mcpEndedCall(&ended)), auth
-	case refused.Load():
-		return refuse(errLocalServer(auth.conn)), auth
 	case err != nil:
 		return refuse(mcpFailure(err, runctx.MCPUpstreamUnavailable)), auth
 	}
-	return &coordinatorv1.CallMCPToolResponse{Text: res.Text, StructuredContent: res.Structured, IsError: res.IsError}, auth
+	resp := &coordinatorv1.CallMCPToolResponse{Text: res.Text, StructuredContent: res.Structured, IsError: res.IsError}
+	if proto.Size(resp) > mcpReplyBytes {
+		return refuse(mcpRefusal(runctx.MCPResultTooLarge, "the result is over %d MiB", mcpReplyBytes>>20)), auth
+	}
+	return resp, auth
 }
 
 // mcpEndedCall is the refusal of a call that ended because a check of its
@@ -306,6 +385,11 @@ func mcpEndedCall(ended *atomic.Bool) *coordinatorv1.MCPGatewayError {
 		return mcpRefusal(runctx.MCPConnectionForbidden, "%s: the lease of the attempt, the attempt, or the step ended during the call", mcpDenied)
 	}
 	return mcpRefusal(runctx.MCPUpstreamUnavailable, "the call did not start in time")
+}
+
+func mcpConnectionChanged(conn *connection.Connection) *coordinatorv1.MCPGatewayError {
+	return mcpRefusal(runctx.MCPConnectionChanged,
+		"connection %q was rotated, reconnected, removed, or replaced since the attempt started", conn.Name)
 }
 
 // watchMCPCall checks the lease, the attempt, and the step of a call again
@@ -358,7 +442,70 @@ func (h *Handler) recheckMCP(ctx context.Context, auth *mcpAuth) (stepOnly bool,
 	if err != nil {
 		return false, err
 	}
-	return true, relayStepLive(auth.dag, runStatus, auth.id.stepName, mcpDenied)
+	if running, _ := mcpStepState(auth.dag, runStatus, auth.id.stepName); !running {
+		return true, mcpStepNotRunning(auth.id.stepName)
+	}
+	return true, nil
+}
+
+// mcpStepState reports whether a step of dag named name runs by runStatus,
+// and, when none does, whether one can still start: a step or a handler
+// that the status lacks or has not started, one that waits to retry, or an
+// action of an agent DAG, which its agent can run again.
+func mcpStepState(dag *ir.DAG, runStatus *ir.DAGRunStatus, name string) (running, pending bool) {
+	pending = dag.IsAgent() && slices.ContainsFunc(dag.Steps, func(s ir.Step) bool { return s.Name == name })
+	found := false
+	nodes := append(slices.Clone(runStatus.Nodes),
+		runStatus.OnInit, runStatus.OnSuccess, runStatus.OnFailure, runStatus.OnAbort, runStatus.OnExit, runStatus.OnWait)
+	for _, node := range nodes {
+		if node == nil || node.Step.Name != name {
+			continue
+		}
+		found = true
+		switch node.Status { //nolint:exhaustive // every other status is not running
+		case ir.NodeRunning:
+			return true, false
+		case ir.NodeNotStarted, ir.NodeRetrying:
+			pending = true
+		}
+	}
+	return false, pending || !found
+}
+
+func mcpStepNotRunning(step string) error {
+	return status.Errorf(codes.PermissionDenied, "%s: the attempt reports no running step %q", mcpDenied, step)
+}
+
+// awaitMCPStep returns nil once the attempt reports a running step of the
+// name, waiting up to mcpStartWait for one that can still start, since a
+// worker reports the start of a step after the step starts.
+func (h *Handler) awaitMCPStep(ctx context.Context, auth *mcpAuth) error {
+	deadline := time.Now().Add(h.mcpStartWait())
+	for {
+		runStatus, err := relayAttemptStatus(ctx, auth.attempt, mcpDenied)
+		if err != nil {
+			return err
+		}
+		running, pending := mcpStepState(auth.dag, runStatus, auth.id.stepName)
+		switch {
+		case running:
+			return nil
+		case !pending || !time.Now().Before(deadline):
+			return mcpStepNotRunning(auth.id.stepName)
+		}
+		select {
+		case <-ctx.Done():
+			return status.Error(codes.Unavailable, ctx.Err().Error())
+		case <-time.After(mcpStartPoll):
+		}
+	}
+}
+
+func (h *Handler) mcpStartWait() time.Duration {
+	if h.mcpStepWait > 0 {
+		return h.mcpStepWait
+	}
+	return mcpStartWait
 }
 
 // authorizeMCP runs the checks of Spec 095 "On a Worker" for a listing or a
@@ -382,15 +529,7 @@ func (h *Handler) authorizeMCP(ctx context.Context, id relayIdentity, connName s
 	if ctx, err = h.inProject(ctx, lease.Project); err != nil {
 		return ctx, nil, mcpStatusRefusal(err)
 	}
-	attempt, err := h.authorizedAttempt(ctx, lease, mcpDenied)
-	if err != nil {
-		return ctx, nil, mcpStatusRefusal(err)
-	}
-	runStatus, err := relayAttemptStatus(ctx, attempt, mcpDenied)
-	if err != nil {
-		return ctx, nil, mcpStatusRefusal(err)
-	}
-	dag, err := h.authorizedDAG(ctx, attempt, "", mcpDenied)
+	attempt, dag, err := h.mcpAttempt(ctx, lease)
 	if err != nil {
 		return ctx, nil, mcpStatusRefusal(err)
 	}
@@ -401,9 +540,6 @@ func (h *Handler) authorizeMCP(ctx context.Context, id relayIdentity, connName s
 			"%s: only a step of the DAG %q of the attempt uses the MCP gateway; dispatch the child DAG %q to a worker of its own, such as with worker_selector",
 			mcpDenied, dag.Name, id.dagName)
 	}
-	if err := relayStepLive(dag, runStatus, id.stepName, mcpDenied); err != nil {
-		return ctx, nil, mcpStatusRefusal(err)
-	}
 	found, entries := spec.MCPServerSteps(dag, id.stepName, connName)
 	switch {
 	case !found:
@@ -411,6 +547,10 @@ func (h *Handler) authorizeMCP(ctx context.Context, id relayIdentity, connName s
 	case entries == nil:
 		return ctx, nil, mcpRefusal(runctx.MCPConnectionForbidden,
 			"%s: a step %q of the DAG %q does not name the connection %q in mcp_servers", mcpDenied, id.stepName, dag.Name, connName)
+	}
+	auth := &mcpAuth{id: id, lease: lease, attempt: attempt, dag: dag, entries: entries}
+	if err := h.awaitMCPStep(ctx, auth); err != nil {
+		return ctx, nil, mcpStatusRefusal(err)
 	}
 	owner, ok := h.connectionOwner(ctx, dag)
 	if !ok {
@@ -430,7 +570,36 @@ func (h *Handler) authorizeMCP(ctx context.Context, id relayIdentity, connName s
 	if err := conn.AdmitOnWorker(); err != nil {
 		return ctx, nil, mcpRefusal(runctx.MCPConnectionForbidden, "%s", err.Error())
 	}
-	return ctx, &mcpAuth{id: id, lease: lease, attempt: attempt, dag: dag, conn: conn, entries: entries}, nil
+	auth.conn = conn
+	return ctx, auth, nil
+}
+
+// mcpAttempt returns the attempt of lease, of a status that the attempt can
+// still change, and its DAG. It reads them from an open session of the
+// attempt, or from the attempt that the coordinator keeps open for the
+// run's status, and looks the attempt up in the run history only when
+// neither has it.
+func (h *Handler) mcpAttempt(ctx context.Context, lease *dispatch.DAGRunLease) (dagrun.Attempt, *ir.DAG, error) {
+	if err := h.checkLeaseProject(ctx, lease); err != nil {
+		return nil, nil, err
+	}
+	if attempt, dag := h.mcpSessions.run(lease.AttemptKey); attempt != nil && attempt.ID() == lease.AttemptID {
+		return attempt, dag, nil
+	}
+	h.attemptsMu.RLock()
+	attempt := h.openAttempts[h.runKey(ctx, lease.DAGRun.ID)]
+	h.attemptsMu.RUnlock()
+	if attempt == nil || attempt.ID() != lease.AttemptID {
+		var err error
+		if attempt, err = h.authorizedAttempt(ctx, lease, mcpDenied); err != nil {
+			return nil, nil, err
+		}
+	}
+	dag, err := h.authorizedDAG(ctx, attempt, "", mcpDenied)
+	if err != nil {
+		return nil, nil, err
+	}
+	return attempt, dag, nil
 }
 
 // mcpLease runs the identity checks 1 and 2 of Spec 094 for id: the caller
@@ -451,23 +620,28 @@ func (h *Handler) mcpLease(ctx context.Context, id relayIdentity) (*dispatch.DAG
 	return lease, nil
 }
 
+// mcpLeaseGone reports whether the lease of the attempt is gone.
+func (h *Handler) mcpLeaseGone(attemptKey string) bool {
+	if h.dagRunLeaseStore == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), mcpLeaseCheckTimeout)
+	defer cancel()
+	_, err := h.dagRunLeaseStore.Get(ctx, attemptKey)
+	return errors.Is(err, dispatch.ErrDAGRunLeaseNotFound)
+}
+
 // mcpSession returns the session of auth's attempt, step, and connection,
-// opened when none is, and the func that releases it. With maxMCPSessions
-// open, it first closes those of attempts whose lease is gone.
-func (h *Handler) mcpSession(ctx context.Context, auth *mcpAuth) (*mcpSession, func(), *coordinatorv1.MCPGatewayError) {
+// opened when none is, and the func that releases it.
+func (h *Handler) mcpSession(auth *mcpAuth) (*mcpSession, func(), *coordinatorv1.MCPGatewayError) {
 	key := mcpSessionKey{attemptKey: auth.id.attemptKey, step: auth.id.stepName, connection: auth.conn.Name}
-	if session, release, ok := h.mcpSessions.acquire(key, h.mcpGateway); ok {
-		return session, release, nil
+	session, release, ok := h.mcpSessions.acquire(key, func() *mcpSession {
+		return &mcpSession{attempt: h.mcpGateway.Attempt(key.step), run: auth.attempt, dag: auth.dag, turn: make(chan struct{}, 1)}
+	})
+	if !ok {
+		return nil, nil, mcpRefusal(runctx.MCPGatewayBusy, "the coordinator has %d sessions of the MCP gateway open", h.mcpSessions.limit())
 	}
-	for _, attemptKey := range h.mcpSessions.attempts() {
-		if _, err := h.dagRunLeaseStore.Get(ctx, attemptKey); errors.Is(err, dispatch.ErrDAGRunLeaseNotFound) {
-			h.mcpSessions.end(attemptKey)
-		}
-	}
-	if session, release, ok := h.mcpSessions.acquire(key, h.mcpGateway); ok {
-		return session, release, nil
-	}
-	return nil, nil, mcpRefusal(runctx.MCPGatewayBusy, "the coordinator has %d sessions of the MCP gateway open", h.mcpSessions.limit())
+	return session, release, nil
 }
 
 // mcpSessionKey names the session of one step of an attempt with one
@@ -480,23 +654,33 @@ type mcpSessionKey struct {
 
 // mcpSession is the gateway's attempt of one step with one connection on the
 // coordinator, which keeps each token that it sends removed from its later
-// answers. turn lets one call run at a time.
+// answers, with the attempt and the DAG that it serves. turn lets one call
+// run at a time.
 type mcpSession struct {
 	attempt runctx.MCPAttempt
+	run     dagrun.Attempt
+	dag     *ir.DAG
 	turn    chan struct{}
 	users   int
-	closed  bool
-	idle    *time.Timer
+	// parked is set on a session without a listing or a call for the idle
+	// time: it leaves its room to others until it is used again.
+	parked bool
+	closed bool
+	idle   *time.Timer
 }
 
-// mcpSessions holds the open sessions of the coordinator. A session closes
-// after mcpSessionIdle without a listing or a call, and when its attempt's
-// lease is found gone.
+// mcpSessions holds the sessions of the coordinator. At most max of them
+// are in use or were used within the idle time; a session closes when its
+// attempt ends or its lease is found gone, and never earlier, so that the
+// tokens it sent stay removed for the whole attempt.
 type mcpSessions struct {
 	mu   sync.Mutex
 	open map[mcpSessionKey]*mcpSession
-	// max overrides maxMCPSessions when positive.
-	max int
+	// max and idle override maxMCPSessions and mcpSessionIdle when positive.
+	max  int
+	idle time.Duration
+	// leaseGone reports whether the lease of an attempt is gone.
+	leaseGone func(attemptKey string) bool
 }
 
 func (s *mcpSessions) limit() int {
@@ -506,25 +690,43 @@ func (s *mcpSessions) limit() int {
 	return maxMCPSessions
 }
 
-// acquire returns the session of key, opening it with gateway when the
-// coordinator has room, and the func that releases it. It reports false when
-// the session would be new and the coordinator has no room.
-func (s *mcpSessions) acquire(key mcpSessionKey, gateway runctx.MCPGateway) (*mcpSession, func(), bool) {
+func (s *mcpSessions) idleTime() time.Duration {
+	if s.idle > 0 {
+		return s.idle
+	}
+	return mcpSessionIdle
+}
+
+// acquire returns the session of key, opening it with open when the
+// coordinator has room, and the func that releases it. It reports false
+// when the session needs room, being new or parked, and the coordinator has
+// none.
+func (s *mcpSessions) acquire(key mcpSessionKey, open func() *mcpSession) (*mcpSession, func(), bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	session := s.open[key]
-	if session == nil {
-		if len(s.open) >= s.limit() {
+	if session == nil || session.parked {
+		active := 0
+		for _, other := range s.open {
+			if !other.parked {
+				active++
+			}
+		}
+		if active >= s.limit() {
 			return nil, nil, false
 		}
+	}
+	if session == nil {
 		if s.open == nil {
 			s.open = make(map[mcpSessionKey]*mcpSession)
 		}
-		session = &mcpSession{attempt: gateway.Attempt(key.step), turn: make(chan struct{}, 1)}
+		session = open()
 		s.open[key] = session
 	}
+	session.parked = false
 	if session.idle != nil {
 		session.idle.Stop()
+		session.idle = nil
 	}
 	session.users++
 	var once sync.Once
@@ -532,7 +734,7 @@ func (s *mcpSessions) acquire(key mcpSessionKey, gateway runctx.MCPGateway) (*mc
 }
 
 // release ends one use of session, and closes it once unused when it was
-// closed meanwhile, or after mcpSessionIdle otherwise.
+// closed meanwhile, or parks it after the idle time otherwise.
 func (s *mcpSessions) release(key mcpSessionKey, session *mcpSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -543,27 +745,38 @@ func (s *mcpSessions) release(key mcpSessionKey, session *mcpSession) {
 		session.attempt.End()
 		return
 	}
-	session.idle = time.AfterFunc(mcpSessionIdle, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.open[key] == session && session.users == 0 {
-			delete(s.open, key)
-			session.attempt.End()
-		}
-	})
+	session.idle = time.AfterFunc(s.idleTime(), func() { s.expire(key, session) })
 }
 
-// attempts returns the attempts that have a session open.
-func (s *mcpSessions) attempts() []string {
+// expire closes session, unused for the idle time, when the lease of its
+// attempt is gone, and otherwise parks it and checks again after the idle
+// time.
+func (s *mcpSessions) expire(key mcpSessionKey, session *mcpSession) {
+	gone := s.leaseGone(key.attemptKey)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var keys []string
-	for key := range s.open {
-		if !slices.Contains(keys, key.attemptKey) {
-			keys = append(keys, key.attemptKey)
+	if s.open[key] != session || session.users > 0 {
+		return
+	}
+	if gone {
+		delete(s.open, key)
+		session.attempt.End()
+		return
+	}
+	session.parked = true
+	session.idle = time.AfterFunc(s.idleTime(), func() { s.expire(key, session) })
+}
+
+// run returns the attempt and the DAG of a session of the attempt, or nil.
+func (s *mcpSessions) run(attemptKey string) (dagrun.Attempt, *ir.DAG) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, session := range s.open {
+		if key.attemptKey == attemptKey {
+			return session.run, session.dag
 		}
 	}
-	return keys
+	return nil, nil
 }
 
 // end closes the sessions of the attempt: at once when unused, and
@@ -592,6 +805,12 @@ func mcpRefusal(outcome runctx.MCPOutcome, format string, args ...any) *coordina
 	return &coordinatorv1.MCPGatewayError{Outcome: string(outcome), Message: string(outcome) + ": " + fmt.Sprintf(format, args...)}
 }
 
+// mcpStartError returns the MCPGatewayError, of no outcome, that fails the
+// step when it starts.
+func mcpStartError(format string, args ...any) *coordinatorv1.MCPGatewayError {
+	return &coordinatorv1.MCPGatewayError{Message: fmt.Sprintf(format, args...)}
+}
+
 // mcpStatusRefusal returns the refusal of a failed check whose error is a
 // gRPC status: upstream_unavailable for an error of the storage, and
 // connection_forbidden otherwise.
@@ -614,6 +833,9 @@ func mcpFailure(err error, fallback runctx.MCPOutcome) *coordinatorv1.MCPGateway
 		if !cerr.RetryAt.IsZero() {
 			out.RetryAfterMs = max(time.Until(cerr.RetryAt).Milliseconds(), 0)
 		}
+	case errors.Is(err, mcpprobe.ErrAddressRefused):
+		return mcpRefusal(runctx.MCPConnectionForbidden,
+			"the server has an address of the coordinator's host, which the coordinator does not dial")
 	case toolcatalog.ConnectionChanged(err):
 		out.Outcome = string(runctx.MCPConnectionChanged)
 	case errors.Is(err, broker.ErrReconnectRequired):
@@ -625,35 +847,46 @@ func mcpFailure(err error, fallback runctx.MCPOutcome) *coordinatorv1.MCPGateway
 	return out
 }
 
-// errLocalAddress refuses a dial of an address of the coordinator's host.
-var errLocalAddress = errors.New("the address is a loopback or unspecified address")
-
-// localDialKey keys the flag that DialMCPServer sets on the context of a
-// request whose dial it refused.
-type localDialKey struct{}
-
-func withLocalDialGuard(ctx context.Context) (context.Context, *atomic.Bool) {
-	refused := new(atomic.Bool)
-	return context.WithValue(ctx, localDialKey{}, refused), refused
-}
-
-func errLocalServer(conn *connection.Connection) *coordinatorv1.MCPGatewayError {
-	return mcpRefusal(runctx.MCPConnectionForbidden, "the server of connection %q has an address of the coordinator's host, which the coordinator does not dial", conn.Name)
-}
-
 // DialMCPServer opens a connection of the MCP gateway to an MCP server, for
-// the steps on workers. It refuses a loopback or an unspecified address, as
-// the name resolves (Spec 095 "On a Worker").
+// the steps on workers. It dials only the addresses of the name that are
+// not loopback or unspecified addresses, and fails with an error that wraps
+// mcpprobe.ErrAddressRefused when the name has no other (Spec 095 "On a
+// Worker").
 func DialMCPServer(ctx context.Context, network, addr string) (net.Conn, error) {
-	dialer := net.Dialer{ControlContext: func(ctx context.Context, _, address string, _ syscall.RawConn) error {
-		ap, err := netip.ParseAddrPort(address)
-		if err == nil && !ap.Addr().Unmap().IsLoopback() && !ap.Addr().Unmap().IsUnspecified() {
-			return nil
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	ipNetwork := "ip"
+	switch network {
+	case "tcp4":
+		ipNetwork = "ip4"
+	case "tcp6":
+		ipNetwork = "ip6"
+	}
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, ipNetwork, host)
+	if err != nil {
+		return nil, err
+	}
+	allowed := slices.DeleteFunc(addrs, func(a netip.Addr) bool {
+		return a.Unmap().IsLoopback() || a.Unmap().IsUnspecified()
+	})
+	if len(allowed) == 0 {
+		return nil, fmt.Errorf("%s: %w", host, mcpprobe.ErrAddressRefused)
+	}
+	var dialer net.Dialer
+	var first error
+	for _, a := range allowed {
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(a.String(), port))
+		if err == nil {
+			return conn, nil
 		}
-		if refused, ok := ctx.Value(localDialKey{}).(*atomic.Bool); ok {
-			refused.Store(true)
+		if first == nil {
+			first = err
 		}
-		return errLocalAddress
-	}}
-	return dialer.DialContext(ctx, network, addr)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, first
 }
