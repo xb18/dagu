@@ -74,14 +74,35 @@ Implemented so far:
   and the end of the attempt one line of each for the calls past it. A run
   in which the gateway is not available fails the step with
   `gateway_unavailable`, and a child DAG that runs in the process of its
-  parent on a worker with `connection_forbidden`. No worker reports the
-  consumer `mcp_servers` yet, so no worker runs such a DAG. The
-  coordinator answers a connection that a DAG names only in
-  `mcp_servers` to a check-only request alone, as Spec 107
+  parent on a worker with `connection_forbidden`. The coordinator
+  answers a connection that a DAG names only in `mcp_servers` to a
+  check-only request alone, as Spec 107
   [Workers](107-connections.md#workers) states.
+- `mcp_servers` on `chat.completion` on a worker, as [On a
+  Worker](#on-a-worker) states: the worker applies the policy of the
+  step, and the coordinator lists the tools in pages of at most 4 MiB
+  and sends each call, under its checks of the caller, the lease, the
+  attempt, the step, and the steps of one name, with the attempt and the
+  step checked again every 10 seconds during a call. A step of a child
+  DAG gets the gateway only in an attempt of its own. The coordinator
+  refuses a server whose name or dialed address is a loopback or
+  unspecified address. A worker reports the consumer `mcp_servers`, and
+  a coordinator that serves the gateway states it with each task. Under
+  another coordinator, admission asks nothing for a connection that the
+  DAG names only in `mcp_servers`, and a step with `mcp_servers` fails
+  when it starts with `gateway_unavailable`. The step must not have
+  ended by the status that the worker reports; that it has started is
+  not checked. As in a local run, each call opens its own session with
+  the server: the coordinator's sessions of an attempt, a step, and a
+  connection keep the tokens that it sent removed from later answers. A
+  session closes after 5 minutes without a listing or a call, and when a
+  check during a call, or the need of room for a new session, finds the
+  lease of its attempt gone. The coordinator writes the process-log line
+  of each call that it receives, and the worker writes one for each call
+  as in a local run.
 
 `mcp_servers` on `agent.run` and `harness.run`, the
-[Loopback Listener](#loopback-listener), `chat.completion` on a worker,
+[Loopback Listener](#loopback-listener), `mcp_servers.<cli>` on a worker,
 the fields of [Records](#records) in node status, and the
 [User Interface](#user-interface) come later. Until then `dagu validate`
 refuses `mcp_servers` on `agent.run` and `harness.run` steps.
@@ -99,7 +120,7 @@ The gateway comes in this order, each step working on its own:
    when the step starts. Implemented.
 3. The calls of `chat.completion` in a local run. Implemented.
 4. The [Records](#records), `agent.run` of `claude` in a local run, and
-   `chat.completion` on a worker.
+   `chat.completion` on a worker, which is implemented.
 5. `harness.run` of `claude` in a local run, and the user interface.
 6. `harness.run` of `claude` on a worker, and `codex`.
 
@@ -635,9 +656,9 @@ A CLI step reaches the gateway of its attempt through one listener.
 - The coordinator keeps one session with the server for each attempt,
   step, connection, and credential generation, and at most 128 sessions
   at a time. A session closes after 5 minutes without a call, and when
-  the lease of its attempt ends. A call that needs a new session while
-  128 are open gets `gateway_busy`. A call that an open session serves
-  never does.
+  the lease of its attempt ends. A listing or a call that needs a new
+  session while 128 are open gets `gateway_busy`. One that an open
+  session serves never does.
 - A call that the worker sends to the coordinator holds the attempt with
   the proof of its dispatch, the step, the connection, the tool's name on
   the server, and the arguments, at most 1 MiB in all. Its answer holds
@@ -769,7 +790,7 @@ the step goes on.
 | `auth_rejected` | Call | The server rejected the retried credential, and the connection stays `connected` |
 | `insufficient_scope` | Call | The server answered 403 with `insufficient_scope`. The error names the scope |
 | `upstream_unavailable` | Listing, call | A network failure, a timeout, a 5xx, or a refresh that failed for a reason that may pass. On a worker, also a call whose answer the worker never got from the coordinator |
-| `gateway_busy` | Call | On a worker, the call needs a new session while 128 are open. A call that an open session serves never gets it |
+| `gateway_busy` | Listing, call | On a worker, the listing or the call needs a new session while 128 are open. One that an open session serves never gets it |
 | `request_too_large` | Call | On `chat.completion`, the arguments are over 1 MiB. On a worker, the request to the coordinator would be over 1 MiB, and the worker does not send it. A CLI's request over a limit of the listener gets the status 413 instead, with no MCP result |
 | `invalid_arguments` | Call | On `chat.completion`, the arguments are not a JSON object. The gateway does not send them |
 | `upstream_error` | Call | The server answered with an HTTP status that has no outcome of its own, such as 400 or 404, or did not answer as an MCP server, or its answer holds a stored value where removal would change the result ([Credentials](#credentials)) |
@@ -834,7 +855,10 @@ steps:
   `chat.completion` step of a local run calls a tool of a static
   connection through the gateway, a write tool outside `unattended` gets
   `approval_required` and is never sent, each call has its line in the
-  step log, and no file of the run holds the stored value.
+  step log, and no file of the run holds the stored value. In
+  `TestWorkerChatMCPServers` the step runs on a worker: the coordinator
+  lists the tools and sends the call, and no file of the worker, of the
+  coordinator, or of the run holds the stored value.
 
 Each change that implements a part of this spec adds its tests here and
 updates [Status](#status).
