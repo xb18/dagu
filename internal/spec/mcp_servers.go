@@ -19,8 +19,8 @@ import (
 const ConnectionConsumerMCPServers = connection.ConsumerMCPServers
 
 const (
-	// mcpServersKey is the key of chat.completion's with and of a step's
-	// llm block.
+	// mcpServersKey is the key of the with of chat.completion and of
+	// agent.run, and of a step's llm block.
 	mcpServersKey          = "mcp_servers"
 	mcpServerKeyConnection = "connection"
 	mcpServerKeyTools      = "tools"
@@ -186,8 +186,12 @@ func inlineUnsupported(raw map[string]any) error {
 }
 
 // stepMCPServers returns the entries of mcp_servers of step when it is a
-// chat.completion step: nil without the key, and empty with an empty list.
+// chat.completion or an agent.run step: nil without the key, and empty with
+// an empty list.
 func stepMCPServers(step ir.Step) []ir.MCPServer {
+	if step.AgentRun != nil {
+		return step.AgentRun.MCPServers
+	}
 	if step.ExecutorConfig.Type != ir.ExecutorTypeChat || step.LLM == nil {
 		return nil
 	}
