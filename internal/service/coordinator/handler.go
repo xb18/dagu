@@ -241,6 +241,8 @@ type Handler struct {
 	connectionTokens          broker.Source                      // Access tokens of those connections
 	connectionsEnabled        bool                               // Whether experimental_connections is on
 	modelGateway              *aigateway.Gateway                 // Model gateway of the steps on workers; nil serves none
+	mcpGateway                runctx.MCPGateway                  // MCP gateway of the steps on workers; nil serves none
+	mcpSessions               mcpSessions                        // Open sessions of the MCP gateway
 	relayRecheckInterval      time.Duration                      // How often an open relay stream checks its lease; 0 is the default
 	relayOpenTimeout          time.Duration                      // How long a relay stream may take to send its open message; 0 is the default
 	relayStreams              relayStreams                       // Open relay streams of each attempt
@@ -371,6 +373,10 @@ type HandlerConfig struct {
 	// 094). Optional - when nil, RelayModelRequest refuses each request
 	// with connection_unavailable.
 	ModelGateway *aigateway.Gateway
+	// MCPGateway serves the listings and calls of the MCP servers of steps
+	// on workers (Spec 095). Optional - when nil, ListMCPTools and
+	// CallMCPTool refuse each request with gateway_unavailable.
+	MCPGateway runctx.MCPGateway
 	// SkillsDir is the skills directory of the default project, from which
 	// FetchSkillFiles serves the skills of steps on workers. Optional -
 	// when empty, FetchSkillFiles refuses each request.
@@ -481,6 +487,7 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		connectionTokens:          cfg.ConnectionTokens,
 		connectionsEnabled:        cfg.ConnectionsEnabled,
 		modelGateway:              cfg.ModelGateway,
+		mcpGateway:                cfg.MCPGateway,
 		skillsDir:                 cfg.SkillsDir,
 		projectsEnabled:           cfg.ProjectsEnabled,
 		workerNodes:               newWorkerNodeRecorder(cfg.WorkerNodeStore),
@@ -649,6 +656,7 @@ func (h *Handler) Poll(ctx context.Context, req *coordinatorv1.PollRequest) (*co
 			if task != nil {
 				task.WorkerId = req.WorkerId
 				task.AgentRun = true
+				task.McpGateway = true
 			}
 			return &coordinatorv1.PollResponse{Task: task, Projects: h.servesProjects()}, nil
 		case <-ctx.Done():
@@ -733,6 +741,7 @@ func (h *Handler) Poll(ctx context.Context, req *coordinatorv1.PollRequest) (*co
 				return nil, status.Error(codes.Internal, "failed to encode claimed task: "+err.Error())
 			}
 			task.AgentRun = true
+			task.McpGateway = true
 			return &coordinatorv1.PollResponse{Task: task, Projects: h.servesProjects()}, nil
 		}
 

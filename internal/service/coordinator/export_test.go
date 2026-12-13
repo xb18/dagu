@@ -92,6 +92,12 @@ func SetRelayRecheckIntervalForTest(h *Handler, interval time.Duration) {
 	h.relayRecheckInterval = interval
 }
 
+// SetMCPSessionLimitForTest sets how many sessions of the MCP gateway h
+// keeps open.
+func SetMCPSessionLimitForTest(h *Handler, limit int) {
+	h.mcpSessions.max = limit
+}
+
 // SetSkillFilesTimeoutForTest sets how long a source of skill files that
 // NewSkillFiles returns waits for the transfer of one skill.
 func SetSkillFilesTimeoutForTest(files runctx.SkillFiles, timeout time.Duration) {

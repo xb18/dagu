@@ -179,7 +179,7 @@ steps:
 	assert.Empty(t, model.Requests()[0].Tools)
 }
 
-// A run without the MCP gateway, such as a run on a worker, fails the step
+// A run without the MCP gateway, such as a workflow test case, fails the step
 // with gateway_unavailable.
 func TestMCPServersWithoutGateway(t *testing.T) {
 	t.Parallel()
@@ -220,7 +220,7 @@ type fakeMCPGateway map[string]*connection.Catalog
 
 func (fakeMCPGateway) Admit(context.Context) error { return nil }
 
-func (g fakeMCPGateway) Attempt() runtime.MCPAttempt { return g }
+func (g fakeMCPGateway) Attempt(string) runtime.MCPAttempt { return g }
 
 func (fakeMCPGateway) End() {}
 

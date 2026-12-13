@@ -47,10 +47,8 @@ const (
 	mcpOK                 runctx.MCPOutcome = "ok"
 	mcpToolError          runctx.MCPOutcome = "tool_error"
 	mcpBudgetExhausted    runctx.MCPOutcome = "budget_exhausted"
-	mcpApprovalRequired   runctx.MCPOutcome = "approval_required"
 	mcpToolChanged        runctx.MCPOutcome = "tool_changed"
 	mcpCatalogUnavailable runctx.MCPOutcome = "catalog_unavailable"
-	mcpRequestTooLarge    runctx.MCPOutcome = "request_too_large"
 	mcpInvalidArguments   runctx.MCPOutcome = "invalid_arguments"
 )
 
@@ -272,13 +270,13 @@ func (s *MCPSession) decide(ctx context.Context, b *mcpBinding, args string, res
 		return "", mcpBudgetExhausted, refusal(mcpBudgetExhausted, fmt.Sprintf("the attempt made the %d calls that the gateway allows", mcpBudget))
 	}
 	if len(args) > mcpMaxArguments {
-		return "", mcpRequestTooLarge, refusal(mcpRequestTooLarge, fmt.Sprintf("the arguments are over %d MiB", mcpMaxArguments>>20))
+		return "", runctx.MCPRequestTooLarge, refusal(runctx.MCPRequestTooLarge, fmt.Sprintf("the arguments are over %d MiB", mcpMaxArguments>>20))
 	}
 	if args != "" && !jsonObject(args) {
 		return "", mcpInvalidArguments, refusal(mcpInvalidArguments, "the arguments are not a JSON object")
 	}
 	if !b.tool.Unattended {
-		return "", mcpApprovalRequired, refusal(mcpApprovalRequired,
+		return "", runctx.MCPApprovalRequired, refusal(runctx.MCPApprovalRequired,
 			fmt.Sprintf("the tool %q of connection %q is a write tool that unattended does not name", b.tool.Tool.Name, b.server.conn.Name))
 	}
 	ctx, cancel := context.WithTimeout(ctx, mcpCallTimeout)

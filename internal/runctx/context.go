@@ -679,10 +679,10 @@ type MCPGateway interface {
 	// the step reads any catalog: it fails with an outcome of Spec 095
 	// Errors when the run cannot, such as connection_forbidden.
 	Admit(ctx context.Context) error
-	// Attempt starts the gateway's part of one attempt of a step. Each
-	// token that its listings and calls send stays removed from their
-	// answers until the attempt ends.
-	Attempt() MCPAttempt
+	// Attempt starts the gateway's part of one attempt of the step named
+	// step. Each token that its listings and calls send stays removed from
+	// their answers until the attempt ends.
+	Attempt(step string) MCPAttempt
 }
 
 // MCPAttempt is the MCP gateway of one attempt of a step.
@@ -736,6 +736,12 @@ const (
 	MCPUpstreamError        MCPOutcome = "upstream_error"
 	MCPResultTooLarge       MCPOutcome = "result_too_large"
 	MCPConfirmationRequired MCPOutcome = "confirmation_required"
+	MCPConnectionForbidden  MCPOutcome = "connection_forbidden"
+	MCPGatewayUnavailable   MCPOutcome = "gateway_unavailable"
+	MCPGatewayBusy          MCPOutcome = "gateway_busy"
+	MCPToolNotOffered       MCPOutcome = "tool_not_offered"
+	MCPApprovalRequired     MCPOutcome = "approval_required"
+	MCPRequestTooLarge      MCPOutcome = "request_too_large"
 )
 
 // MCPCallError is a call of the MCP gateway that was refused or got no

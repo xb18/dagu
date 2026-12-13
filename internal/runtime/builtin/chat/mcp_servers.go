@@ -16,8 +16,8 @@ import (
 )
 
 // errNoMCPGateway refuses mcp_servers in a run without the MCP gateway,
-// such as a run on a worker.
-var errNoMCPGateway = errors.New("gateway_unavailable: this run has no MCP gateway; run the DAG locally")
+// such as a workflow test case.
+var errNoMCPGateway = errors.New("gateway_unavailable: this run has no MCP gateway")
 
 // startMCP makes the start checks of the step's mcp_servers and returns the
 // gateway's policy of the attempt, whose tools it adds to the step's
@@ -35,7 +35,7 @@ func (e *Executor) startMCP(ctx context.Context) (*agenttools.MCPSession, error)
 	if len(e.step.LLM.MCPServers) > 0 && rCtx.Connections == nil {
 		return nil, errNoMCPGateway
 	}
-	attempt := rCtx.MCPGateway.Attempt()
+	attempt := rCtx.MCPGateway.Attempt(e.step.Name)
 	servers, err := e.pinMCPTools(ctx, attempt)
 	if err != nil {
 		attempt.End()

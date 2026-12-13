@@ -171,6 +171,14 @@ func New(roots *x509.CertPool) *Client {
 	}
 }
 
+// WithDial returns a copy of c that opens each connection to a server with
+// dial, such as one that refuses some addresses.
+func (c *Client) WithDial(dial func(ctx context.Context, network, addr string) (net.Conn, error)) *Client {
+	out := *c
+	out.dial = dial
+	return &out
+}
+
 // Probe asks the server at cred.Resource, with cred's values, to list its
 // tools. Before each request it calls current, which returns an error
 // when the probe must stop; Probe then returns that error, with no
